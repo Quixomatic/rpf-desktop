@@ -18,9 +18,15 @@
  *   bun run dist                                   this OS's installer (Windows: NSIS .exe; macOS: DMG + zip)
  *   bun run scripts/build-desktop-artifact.ts --platform win --arch x64 --target nsis|dir
  *       [--skip-build] [--keep-stage] [--output-dir <dir>] [--version <x.y.z>] [--signed] [--layout sidecar|merged]
+ *       [--test-identity]
  *
  * --layout merged stages the macOS/Linux layout on Windows (a `dir` build checks it without a Mac). Signing (D4) is
  * configured but only used with --signed and the CI's secrets; this script never publishes.
+ *
+ * --test-identity builds a side-by-side copy ("React Portal Forge Test", app id com.turboforge.rpf.test, its own
+ * executable, install folder, uninstall entry and updater cache): installing, updating and uninstalling it never
+ * touches an installed React Portal Forge (the installer closes running copies of its own executable, and replaces the
+ * install registered under its app id). The updater tests use it.
  */
 import { createPackageWithOptions, getRawHeader, statFile } from '@electron/asar';
 import { spawnSync } from 'node:child_process';
@@ -38,7 +44,7 @@ import {
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { APP_IDENTITY } from '../src/config.ts';
+import { APP_IDENTITY, WINDOWS_PUBLISHER_NAMES } from '../src/config.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const RPF = resolve(ROOT, '..', 'rpforge');
@@ -79,8 +85,32 @@ export function macExclusions(arch: Arch): string[] {
     return [`!**/node_modules/**/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`];
 }
 
-/** The artifact name (no spaces: GitHub release assets and update feeds). */
-const ARTIFACT_STEM = APP_IDENTITY.productName.replace(/\s+/g, '-');
+/** What names an installed copy: the product name, app id and executable name. */
+export interface BuildIdentity {
+    productName: string;
+    appId: string;
+    executableName: string;
+}
+
+/** The released app's identity. */
+export const RELEASE_IDENTITY: BuildIdentity = {
+    productName: APP_IDENTITY.productName,
+    appId: APP_IDENTITY.appId,
+    executableName: APP_IDENTITY.executableName,
+};
+
+/** The side-by-side test copy's identity (--test-identity). */
+export const TEST_IDENTITY: BuildIdentity = {
+    productName: `${APP_IDENTITY.productName} Test`,
+    appId: `${APP_IDENTITY.appId}.test`,
+    executableName: `${APP_IDENTITY.executableName}-test`,
+};
+
+/**
+ * The artifact name stem (no spaces: GitHub release assets and update feeds).
+ * @param identity the build's identity
+ */
+const artifactStem = (identity: BuildIdentity) => identity.productName.replace(/\s+/g, '-');
 
 /**
  * The electron-builder configuration (the reference app's createBuildConfig, for Forge's needs).
@@ -90,6 +120,7 @@ const ARTIFACT_STEM = APP_IDENTITY.productName.replace(/\s+/g, '-');
  * @param signed whether to sign (D4: Azure Artifact Signing on Windows, Developer ID on macOS)
  * @param arch the CPU
  * @param layout where rpf goes: the Windows sidecar, or merged into the app (macOS/Linux)
+ * @param identity the product name, app id and executable name (the release's, or the side-by-side test copy's)
  * @returns the `build` object of the staged package.json
  */
 export function createBuildConfig(
@@ -98,11 +129,13 @@ export function createBuildConfig(
     version: string,
     signed: boolean,
     arch: Arch,
-    layout: 'sidecar' | 'merged' = platform === 'win' ? 'sidecar' : 'merged'
+    layout: 'sidecar' | 'merged' = platform === 'win' ? 'sidecar' : 'merged',
+    identity: BuildIdentity = RELEASE_IDENTITY
 ): Record<string, unknown> {
+    const ARTIFACT_STEM = artifactStem(identity);
     const config: Record<string, unknown> = {
-        appId: APP_IDENTITY.appId,
-        productName: APP_IDENTITY.productName,
+        appId: identity.appId,
+        productName: identity.productName,
         artifactName: `${ARTIFACT_STEM}-\${version}-\${arch}.\${ext}`,
         copyright: `Copyright © ${new Date().getFullYear()} ${APP_IDENTITY.author}`,
         electronLanguages: ['en-US'],
@@ -131,7 +164,7 @@ export function createBuildConfig(
                   ],
               }
             : {}),
-        protocols: [{ name: APP_IDENTITY.productName, schemes: [APP_IDENTITY.scheme] }],
+        protocols: [{ name: identity.productName, schemes: [APP_IDENTITY.scheme] }],
         // The update feed (D5): the public releases-only repo. Writes app-update.yml and latest*.yml; never uploads
         // from here (--publish never).
         publish: [
@@ -140,6 +173,11 @@ export function createBuildConfig(
                 owner: APP_IDENTITY.releases.owner,
                 repo: APP_IDENTITY.releases.repo,
                 releaseType: 'release',
+                // A signed Windows build: electron-updater installs an update only when the new installer's Authenticode
+                // signer is one of these (app-update.yml `publisherName`). Every name the app is or will be signed by is
+                // listed from the first release, so moving to the next identity doesn't break installed copies. Unsigned
+                // builds list none (verification is skipped).
+                ...(signed && platform === 'win' ? { publisherName: [...WINDOWS_PUBLISHER_NAMES] } : {}),
             },
         ],
     };
@@ -167,7 +205,7 @@ export function createBuildConfig(
         if (target === 'dmg')
             config.dmg = {
                 // Finder caches DMG window settings by volume name; each version gets its own.
-                title: `${APP_IDENTITY.productName} ${version} Installer`,
+                title: `${identity.productName} ${version} Installer`,
                 window: { width: 640, height: 432 },
                 contents: [
                     { x: 166, y: 214, type: 'file' },
@@ -182,12 +220,12 @@ export function createBuildConfig(
         config.toolsets = { appimage: '1.0.3' };
         config.linux = {
             target: target === 'AppImage' ? ['AppImage', 'deb'] : [target],
-            executableName: APP_IDENTITY.executableName,
+            executableName: identity.executableName,
             icon: 'icon.png',
             category: 'Development',
             synopsis: APP_IDENTITY.description,
             maintainer: `${APP_IDENTITY.author} <support@turboforge.dev>`,
-            desktop: { entry: { StartupWMClass: APP_IDENTITY.productName } },
+            desktop: { entry: { StartupWMClass: identity.productName } },
         };
         // electron-updater replaces an AppImage in place only when its name has no version.
         config.appImage = { artifactName: `${ARTIFACT_STEM}-\${arch}.\${ext}` };
@@ -229,6 +267,7 @@ export function createBuildConfig(
                 endpoint: process.env.AZURE_SIGNING_ENDPOINT,
                 codeSigningAccountName: process.env.AZURE_SIGNING_ACCOUNT,
                 certificateProfileName: process.env.AZURE_SIGNING_PROFILE,
+                // The identity this build is signed by (one of WINDOWS_PUBLISHER_NAMES); the update check accepts them all.
                 publisherName: process.env.AZURE_SIGNING_PUBLISHER,
             };
         }
@@ -396,6 +435,7 @@ async function main(): Promise<void> {
             'keep-stage': { type: 'boolean' },
             signed: { type: 'boolean' },
             layout: { type: 'string' },
+            'test-identity': { type: 'boolean' },
         },
     });
     const host: Platform = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : 'linux';
@@ -404,6 +444,7 @@ async function main(): Promise<void> {
     const target = values.target || (platform === 'win' ? 'nsis' : platform === 'mac' ? 'dmg' : 'AppImage');
     const layout = (values.layout || (platform === 'win' ? 'sidecar' : 'merged')) as 'sidecar' | 'merged';
     const signed = !!values.signed;
+    const identity = values['test-identity'] ? TEST_IDENTITY : RELEASE_IDENTITY;
     const desktopPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
     const rpfPkg = JSON.parse(readFileSync(join(RPF, 'package.json'), 'utf8'));
     const version = values.version || desktopPkg.version;
@@ -434,7 +475,9 @@ async function main(): Promise<void> {
     mkdirSync(join(work, 'tmp'), { recursive: true });
     const stageRoot = mkdtempSync(join(work, `${platform}-${arch}-`));
     const app = join(stageRoot, 'app');
-    console.log(`[desktop-artifact] Staging in ${stageRoot} (${platform}/${arch}/${target}, ${layout}, v${version})`);
+    console.log(
+        `[desktop-artifact] Staging in ${stageRoot} (${platform}/${arch}/${target}, ${layout}, ${identity.productName} v${version})`
+    );
     mkdirSync(app, { recursive: true });
     cpSync(join(ROOT, 'dist-electron'), join(app, 'dist-electron'), {
         recursive: true,
@@ -459,8 +502,8 @@ async function main(): Promise<void> {
     }
 
     const stagePkg = {
-        name: APP_IDENTITY.executableName,
-        productName: APP_IDENTITY.productName,
+        name: identity.executableName,
+        productName: identity.productName,
         version,
         private: true,
         description: APP_IDENTITY.description,
@@ -469,7 +512,7 @@ async function main(): Promise<void> {
         main: 'dist-electron/main.cjs',
         // For logs and About: which rpf this build bundles.
         rpfVersion: rpfPkg.version,
-        build: createBuildConfig(platform, target, version, signed, arch, layout),
+        build: createBuildConfig(platform, target, version, signed, arch, layout, identity),
         dependencies,
         devDependencies: { electron: desktopPkg.devDependencies.electron },
     };

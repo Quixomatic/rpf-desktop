@@ -31,7 +31,7 @@ import {
     readWindowState,
     writeWindowState,
 } from '../src/window-state.ts';
-import { createBuildConfig, FILE_EXCLUSIONS } from '../scripts/build-desktop-artifact.ts';
+import { createBuildConfig, FILE_EXCLUSIONS, TEST_IDENTITY } from '../scripts/build-desktop-artifact.ts';
 import {
     getInitialWindowBackgroundColor,
     getWindowTitleBarOptions,
@@ -362,7 +362,25 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
     ok('config: the deep-link scheme', win.protocols[0].schemes[0] === 'rpforge');
     ok(
         'config: update feed is the public releases repo',
-        win.publish[0].repo === 'react-portal-forge' && win.publish[0].provider === 'github'
+        win.publish[0].repo === 'rpf-desktop' && win.publish[0].provider === 'github'
+    );
+    ok('config (windows): unsigned lists no publisher (no signature check)', !('publisherName' in win.publish[0]));
+    const signedWinFeed = createBuildConfig('win', 'nsis', '0.1.0', true, 'x64') as any;
+    ok(
+        'config (windows, signed): updates accept both publishers',
+        JSON.stringify(signedWinFeed.publish[0].publisherName) === JSON.stringify(['James Freund', 'TurboForge LLC'])
+    );
+    ok(
+        'config (macOS, signed): no Windows publisher list',
+        !('publisherName' in (createBuildConfig('mac', 'dmg', '0.1.0', true, 'arm64') as any).publish[0])
+    );
+    const side = createBuildConfig('win', 'nsis', '0.1.0', false, 'x64', 'sidecar', TEST_IDENTITY) as any;
+    ok(
+        'config (test identity): its own app id, name and artifacts, the same feed',
+        side.appId === 'com.turboforge.rpf.test' &&
+            side.productName === 'React Portal Forge Test' &&
+            side.artifactName.startsWith('React-Portal-Forge-Test-') &&
+            side.publish[0].repo === 'rpf-desktop'
     );
     const mac = createBuildConfig('mac', 'dmg', '0.1.0', false, 'arm64') as any;
     ok('config (macOS): DMG + zip (zip feeds updates)', mac.mac.target.join() === 'dmg,zip' && !!mac.dmg);

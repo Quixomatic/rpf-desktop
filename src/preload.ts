@@ -4,7 +4,8 @@ import { IPC } from './channels.ts';
 /**
  * The window's preload (sandboxed): a narrow bridge, nothing else (.plans/forge-desktop.md §4.11). Forge's page learns
  * it runs in the desktop app (forge-app's lib/desktop.ts) and receives the menu's actions; the crash page gets its
- * buttons. D5 adds the updater's state and commands here.
+ * buttons; the updater's state and commands (D5, the reference app's getUpdateState / checkForUpdate / downloadUpdate /
+ * installUpdate / onUpdateState) drive Forge's update button and Settings › About.
  */
 contextBridge.exposeInMainWorld('forgeDesktop', {
     host: 'desktop',
@@ -35,6 +36,29 @@ contextBridge.exposeInMainWorld('forgeDesktop', {
         };
         ipcRenderer.on(IPC.fullscreenState, wrapped);
         return () => ipcRenderer.removeListener(IPC.fullscreenState, wrapped);
+    },
+    /** The updater's state now. */
+    getUpdateState: () => ipcRenderer.invoke(IPC.updateGetState),
+    /** Checks for an update; resolves with whether a check ran and the state after it. */
+    checkForUpdate: () => ipcRenderer.invoke(IPC.updateCheck),
+    /** Downloads the offered update (progress arrives through onUpdateState). */
+    downloadUpdate: () => ipcRenderer.invoke(IPC.updateDownload),
+    /**
+     * Installs the downloaded update and restarts the app.
+     * @param expectedVersion install only this downloaded version
+     */
+    installUpdate: (expectedVersion?: string) => ipcRenderer.invoke(IPC.updateInstall, expectedVersion),
+    /**
+     * Subscribes to the updater's state.
+     * @param listener called with each new state
+     * @returns the unsubscribe
+     */
+    onUpdateState: (listener: (state: unknown) => void) => {
+        const wrapped = (_e: IpcRendererEvent, state: unknown) => {
+            if (typeof state === 'object' && state !== null) listener(state);
+        };
+        ipcRenderer.on(IPC.updateState, wrapped);
+        return () => ipcRenderer.removeListener(IPC.updateState, wrapped);
     },
     /**
      * Subscribes to the application menu's actions.

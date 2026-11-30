@@ -5,3 +5,5 @@ dist-electron/
 release/
 # Build stage, electron-builder temp files and tool cache (bun run dist)
 stage/
+# The local update feed for updater tests (scripts/mock-update-server.ts)
+release-mock/

@@ -19,4 +19,14 @@ export const IPC = {
     getFullscreenState: 'forge:get-fullscreen-state',
     /** Main → page: the window entered or left full screen (macOS). */
     fullscreenState: 'forge:fullscreen-state',
+    /** Main → page: the updater's state, on every change (updates/desktop-updates.ts). */
+    updateState: 'forge:update-state',
+    /** Page → main: the updater's state now. */
+    updateGetState: 'forge:update-get-state',
+    /** Page → main: check for an update. */
+    updateCheck: 'forge:update-check',
+    /** Page → main: download the offered update. */
+    updateDownload: 'forge:update-download',
+    /** Page → main: install the downloaded update and restart (optionally only a given version). */
+    updateInstall: 'forge:update-install',
 } as const;

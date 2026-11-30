@@ -7,7 +7,8 @@ import type { MenuItemConstructorOptions } from 'electron';
  * - Cmd/Ctrl+W never closes the window (in Forge it belongs to the page);
  * - View's reload, DevTools and zoom act on the app's own page, not whatever has focus;
  * - Settings... (Cmd/Ctrl+,) is sent to the page, which opens its Settings modal;
- * - Help › Check for Updates... (the app's own updater arrives in D5; until then it explains why it's off).
+ * - Check for Updates... checks with the app's updater and answers in a native dialog (download, restart, or why
+ *   updates are off).
  *
  * The template is built from plain handlers so it can be checked without Electron.
  */

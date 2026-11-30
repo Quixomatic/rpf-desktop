@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Readable, Writable } from 'node:stream';
+import { killTree } from '../../forge-app/src/server/shutdown.ts';
 
 /**
  * The Forge server as a child of the app (.plans/forge-desktop.md §4.2, after the reference app's
@@ -286,11 +287,14 @@ export class BackendManager extends EventEmitter {
     }
 
     /**
-     * The ordered stop: closes fd 3 (the server shuts down cleanly and releases the lock), waits up to the grace
-     * period, then kills.
+     * The ordered stop: closes fd 3 (the server shuts down cleanly, each of its closes under a deadline, and releases
+     * the lock), waits up to the grace period, then kills the server with everything it started (forge-app's
+     * killTree: on Windows a plain kill leaves its `rpf mcp` children, which run this app's binary, holding files the
+     * updater replaces).
+     * @param o.timeoutMs the grace period (default: stopGraceMs)
      * @returns once the child is gone
      */
-    async stop(): Promise<void> {
+    async stop(o: { timeoutMs?: number } = {}): Promise<void> {
         this.wanted = false;
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = null;
@@ -301,9 +305,21 @@ export class BackendManager extends EventEmitter {
         }
         const gone = new Promise<void>((r) => child.once('exit', () => r()));
         (child.stdio[3] as Writable).end();
-        const timer = setTimeout(() => child.kill(), this.o.stopGraceMs);
+        const timer = setTimeout(() => {
+            this.output(
+                `Forge's server didn't stop within ${o.timeoutMs ?? this.o.stopGraceMs} ms; killing it.`,
+                'stderr'
+            );
+            killTree(child.pid);
+            child.kill();
+        }, o.timeoutMs ?? this.o.stopGraceMs);
         await gone;
         clearTimeout(timer);
+    }
+
+    /** Whether the app wants the server running (a crash restarts it; stop, conflict and failure clear it). */
+    isRunning(): boolean {
+        return this.wanted;
     }
 
     /** The running child's pid (tests and logs). */

@@ -1,5 +1,6 @@
 import {
     app,
+    autoUpdater as electronAutoUpdater,
     BrowserWindow,
     clipboard,
     dialog,
@@ -26,6 +27,10 @@ import { openDesktopLog } from './logs.ts';
 import { buildMenuTemplate, nextZoomLevel } from './menu.ts';
 import { errorPage, loadingPage, windowTitle } from './pages.ts';
 import { discoverShellEnv } from './shell-env.ts';
+import { DesktopUpdates } from './updates/desktop-updates.ts';
+import { createElectronUpdater } from './updates/electron-updater.ts';
+import { saveRelaunchEnv, takeRelaunchEnv } from './updates/relaunch-env.ts';
+import type { DesktopRuntimeArch, DesktopUpdateState } from './updates/update-machine.ts';
 import {
     getInitialWindowBackgroundColor,
     getWindowTitleBarOptions,
@@ -46,15 +51,28 @@ import {
  * one instance, one window (state remembered), the application menu, `rpforge://` deep links, the shell environment
  * for GUI launches, external links in the system browser, the desktop log, and a crash page. The Forge server runs as
  * a child of this same binary (backend.ts): rpf's own `rpf forge` startup, so the app and npm `rpf forge` share one
- * code path, one rpf home and one lock. D5 adds the updater.
+ * code path, one rpf home and one lock. The app updates itself (updates/desktop-updates.ts, D5).
  */
+
+/**
+ * After an update the installer starts the new version with the shell's environment: the settings this app was
+ * started with (another rpf home, a test profile) come back from the file the old version left (updates/relaunch-env.ts).
+ * First, so everything below sees them.
+ */
+/**
+ * The installed copy's product name: the packaged package.json's (a side-by-side test build has its own, so its profile
+ * and files never mix with an installed app's); the release name when unpackaged.
+ */
+const PRODUCT_NAME = app.isPackaged ? app.getName() : APP_IDENTITY.productName;
+const RELAUNCH_ENV_FILE = join(app.getPath('appData'), PRODUCT_NAME, 'update-relaunch-env.json');
+Object.assign(process.env, takeRelaunchEnv(RELAUNCH_ENV_FILE, process.argv, process.env));
 
 /** The rpf home shared with npm rpf (RPFORGE_HOME overrides, as everywhere in rpf). */
 const HOME = process.env.RPFORGE_HOME || join(homedir(), '.rpforge');
 
 // Tests and side-by-side runs can keep Electron's own profile (window state, caches) out of the user's AppData.
 if (process.env.FORGE_DESKTOP_USER_DATA) app.setPath('userData', resolve(process.env.FORGE_DESKTOP_USER_DATA));
-app.setName(APP_IDENTITY.productName);
+app.setName(PRODUCT_NAME);
 if (process.platform === 'win32') app.setAppUserModelId(APP_IDENTITY.appId);
 
 const log = openDesktopLog(join(HOME, 'logs'), !app.isPackaged);
@@ -85,6 +103,8 @@ let win: BrowserWindow | null = null;
 let backend: BackendManager | null = null;
 let current: ReadyInfo | null = null;
 let quitting = false;
+/** The updater (configured at boot). */
+let updates: DesktopUpdates | null = null;
 /** The last failure's text, for the crash page's Copy log button. */
 let lastFailure = '';
 
@@ -321,14 +341,16 @@ async function handleDeepLink(link: DeepLink): Promise<void> {
 }
 
 /**
- * Registers `rpforge://` with the OS for this app. The installed app always does (macOS also has it in Info.plist);
- * an unpackaged run only with FORGE_DESKTOP_REGISTER_PROTOCOL=1, so dev runs never take the scheme from an installed
- * copy.
+ * Registers `rpforge://` with the OS for this app. The installed app does (macOS also has it in Info.plist) unless
+ * FORGE_DESKTOP_REGISTER_PROTOCOL=0 (a side-by-side test install must not take the scheme from the user's app); an
+ * unpackaged run only with FORGE_DESKTOP_REGISTER_PROTOCOL=1, so dev runs never take the scheme from an installed copy.
  */
 function registerProtocol(): void {
     try {
-        if (app.isPackaged) app.setAsDefaultProtocolClient(APP_IDENTITY.scheme);
-        else if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL === '1')
+        if (app.isPackaged) {
+            if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL !== '0')
+                app.setAsDefaultProtocolClient(APP_IDENTITY.scheme);
+        } else if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL === '1')
             app.setAsDefaultProtocolClient(APP_IDENTITY.scheme, process.execPath, [resolve(__dirname, '..')]);
     } catch (e) {
         log.write(`deep links: couldn't register ${APP_IDENTITY.scheme}:// (${(e as Error).message})`);
@@ -349,7 +371,7 @@ function installMenu(): void {
             focusWindow();
             if (forgeShown()) win!.webContents.send(IPC.menuAction, 'open-about');
         },
-        checkForUpdates: () => void explainUpdates(),
+        checkForUpdates: () => void checkForUpdatesFromMenu(),
         openLogs: () => void shell.openPath(log.dir),
         openReleases: () => void shell.openExternal(RELEASES_URL),
         contents: (command) => {
@@ -374,19 +396,168 @@ function installMenu(): void {
     });
 }
 
-/** Help › Check for Updates... until the app's own updater lands (D5): says so, and offers the releases page. */
-async function explainUpdates(): Promise<void> {
-    const { response } = await dialog.showMessageBox({
-        type: 'info',
-        title: 'Updates unavailable',
-        message: 'Automatic updates are not available right now.',
-        detail: `This version of ${APP_IDENTITY.productName} (${app.getVersion()}, rpf ${RPF_VERSION || 'unknown'}) doesn't update itself yet. New versions are on the releases page.`,
-        buttons: ['Open releases page', 'OK'],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
+/* ================================ Updates ================================ */
+
+/**
+ * The machine's and this build's CPU (an Intel build under Rosetta updates to the arm64 build).
+ */
+function runtimeInfo(): {
+    hostArch: DesktopRuntimeArch;
+    appArch: DesktopRuntimeArch;
+    runningUnderArm64Translation: boolean;
+} {
+    const appArch: DesktopRuntimeArch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'x64' : 'other';
+    const translated = process.platform === 'darwin' && app.runningUnderARM64Translation === true;
+    return { hostArch: translated ? 'arm64' : appArch, appArch, runningUnderArm64Translation: translated };
+}
+
+/**
+ * A boolean environment switch (1, true, yes, on).
+ * @param v the value
+ */
+const envFlag = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v || '').trim());
+
+/**
+ * Creates the updater and starts it (the reference app's DesktopUpdates.configure at startup): checks 15 s after start
+ * and every 4 h against the GitHub releases feed in app-update.yml, or a local mock feed for tests
+ * (FORGE_DESKTOP_MOCK_UPDATES=1, FORGE_DESKTOP_MOCK_UPDATE_SERVER_PORT).
+ */
+function setupUpdates(): void {
+    const write = (level: string, message: string, fields?: Record<string, unknown>) =>
+        log.write(
+            `updater${level === 'info' ? '' : ` ${level}`}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ''}`
+        );
+    const port = parseInt(process.env.FORGE_DESKTOP_MOCK_UPDATE_SERVER_PORT || '', 10);
+    updates = new DesktopUpdates({
+        // electron-updater's own log (feed URLs, download paths, installer arguments) goes to the desktop log too.
+        updater: createElectronUpdater({
+            info: (m) => log.write(`electron-updater: ${m}`),
+            warn: (m) => log.write(`electron-updater warn: ${m}`),
+            error: (m) => log.write(`electron-updater error: ${m}`),
+        }),
+        environment: {
+            appVersion: app.getVersion(),
+            runtimeInfo: runtimeInfo(),
+            isPackaged: app.isPackaged,
+            platform: process.platform,
+            appUpdateYmlPath: app.isPackaged
+                ? join(process.resourcesPath, 'app-update.yml')
+                : join(app.getAppPath(), 'dev-app-update.yml'),
+            resourcesPath: process.resourcesPath,
+            runtimeDir: join(app.getPath('userData'), 'runtime'),
+        },
+        config: {
+            appImagePath: process.env.APPIMAGE?.trim() || undefined,
+            disableAutoUpdate: envFlag(process.env.FORGE_DESKTOP_DISABLE_AUTO_UPDATE),
+            mockUpdates: envFlag(process.env.FORGE_DESKTOP_MOCK_UPDATES),
+            mockUpdateServerPort: port > 0 && port < 65536 ? port : 3000,
+        },
+        backend: {
+            isRunning: () => !!backend?.isRunning(),
+            stop: async (o) => {
+                await backend?.stop(o);
+                // The relaunched version starts from the shell: it gets this run's settings back from this file.
+                try {
+                    if (saveRelaunchEnv(RELAUNCH_ENV_FILE, process.env))
+                        log.write(`updater: saved the launch settings for the relaunch (${RELAUNCH_ENV_FILE})`);
+                } catch (e) {
+                    log.write(`updater warn: couldn't save the launch settings: ${(e as Error).message}`);
+                }
+            },
+            start: () => backend?.start(),
+        },
+        quitting: {
+            get: () => quitting,
+            set: (v) => {
+                quitting = v;
+            },
+        },
+        send: (state: DesktopUpdateState) => {
+            for (const w of BrowserWindow.getAllWindows())
+                if (!w.isDestroyed()) w.webContents.send(IPC.updateState, state);
+        },
+        log: {
+            info: (m, f) => write('info', m, f),
+            warn: (m, f) => write('warn', m, f),
+            error: (m, f) => write('error', m, f),
+        },
     });
-    if (response === 0) void shell.openExternal(RELEASES_URL);
+    updates.configure();
+}
+
+/** Help › Check for Updates... (the reference app's checkForUpdatesFromMenu): checks, then answers in a dialog. */
+async function checkForUpdatesFromMenu(): Promise<void> {
+    if (!updates) return;
+    const name = APP_IDENTITY.productName;
+    const disabledReason = updates.disabledReason();
+    if (disabledReason !== null) {
+        log.write(`updater: manual update check requested, but updates are disabled (${disabledReason})`);
+        await dialog.showMessageBox({
+            type: 'info',
+            title: 'Updates unavailable',
+            message: 'Automatic updates are not available right now.',
+            detail: disabledReason,
+            buttons: ['OK'],
+        });
+        return;
+    }
+    focusWindow();
+    const { state } = await updates.check('menu');
+    if (state.status === 'up-to-date') {
+        await dialog.showMessageBox({
+            type: 'info',
+            title: "You're up to date!",
+            message: `${name} ${state.currentVersion} is currently the newest version available.`,
+            buttons: ['OK'],
+        });
+    } else if (state.status === 'available') {
+        const { response } = await dialog.showMessageBox({
+            type: 'info',
+            title: 'Update available',
+            message:
+                state.availableVersion === null
+                    ? `A new version of ${name} is available.`
+                    : `${name} ${state.availableVersion} is available.`,
+            detail: `You're running ${name} ${state.currentVersion}.`,
+            buttons: ['Download', 'Later'],
+            defaultId: 0,
+            cancelId: 1,
+        });
+        if (response === 0) await updates.download();
+    } else if (state.status === 'downloading') {
+        await dialog.showMessageBox({
+            type: 'info',
+            title: 'Update downloading',
+            message:
+                state.availableVersion === null
+                    ? `A new version of ${name} is already downloading.`
+                    : `${name} ${state.availableVersion} is already downloading.`,
+            buttons: ['OK'],
+        });
+    } else if (state.status === 'downloaded') {
+        const version = state.downloadedVersion ?? state.availableVersion;
+        const { response } = await dialog.showMessageBox({
+            type: 'info',
+            title: 'Update ready',
+            message:
+                version === null
+                    ? `A new version of ${name} is ready to install.`
+                    : `${name} ${version} is ready to install.`,
+            detail: `${name} will restart to install it. Any running tasks will be interrupted.`,
+            buttons: ['Restart', 'Later'],
+            defaultId: 0,
+            cancelId: 1,
+        });
+        if (response === 0) await updates.install();
+    } else if (state.status === 'error') {
+        await dialog.showMessageBox({
+            type: 'warning',
+            title: 'Update check failed',
+            message: 'Could not check for updates.',
+            detail: state.message ?? 'An unknown error occurred. Please try again later.',
+            buttons: ['OK'],
+        });
+    }
 }
 
 /* ================================ Existing Forge (D1 hand-off) ================================ */
@@ -469,6 +640,7 @@ async function boot(): Promise<void> {
     );
     installMenu();
     registerProtocol();
+    setupUpdates();
     const existing = readForgeLock(HOME);
     if (existing) {
         const live = await confirmHolder(HOME, existing);
@@ -559,6 +731,23 @@ ipcMain.handle(IPC.openReleases, (e) => {
 ipcMain.handle(IPC.setTheme, (e, theme: unknown) => {
     if (fromWindow(e) && isDesktopTheme(theme)) nativeTheme.themeSource = theme;
 });
+// The updater, for Forge's update button and Settings › About (the reference app's update IPC methods).
+ipcMain.handle(IPC.updateGetState, (e) => (fromWindow(e) ? (updates?.getState() ?? null) : null));
+ipcMain.handle(IPC.updateCheck, async (e) => {
+    if (!fromWindow(e) || !updates) return null;
+    return updates.check('web-ui');
+});
+ipcMain.handle(IPC.updateDownload, async (e) => {
+    if (!fromWindow(e) || !updates) return null;
+    return updates.download();
+});
+ipcMain.handle(IPC.updateInstall, async (e, expectedVersion: unknown) => {
+    if (!fromWindow(e) || !updates) return null;
+    // A version installs only that downloaded build, never one that replaced it.
+    if (typeof expectedVersion !== 'string') return updates.install();
+    const { accepted, completed, state } = await updates.installPrepared(expectedVersion);
+    return { accepted, completed, state };
+});
 ipcMain.on(IPC.getFullscreenState, (e) => {
     e.returnValue = !!win && !win.isDestroyed() && win.isFullScreen();
 });
@@ -575,8 +764,17 @@ if (!app.requestSingleInstanceLock()) {
     });
     app.whenReady().then(boot, (e) => log.write(`boot failed: ${(e as Error).stack}`));
     app.on('window-all-closed', () => {
-        // macOS apps stay running without windows (the Dock icon brings one back); elsewhere closing it quits.
-        if (process.platform !== 'darwin') app.quit();
+        // macOS apps stay running without windows (the Dock icon brings one back); elsewhere closing it quits. An
+        // update's quit closes them itself.
+        if (process.platform !== 'darwin' && !quitting) app.quit();
+    });
+    // electron-updater's quitAndInstall: the updater owns the quit, install and relaunch from here (cancelling the
+    // before-quit that follows would break it, most visibly on macOS). The server already stopped; the windows go now,
+    // inline, since the quit proceeds as soon as this returns.
+    electronAutoUpdater.on('before-quit-for-update', () => {
+        quitting = true;
+        log.write('updater: allowing the updater-controlled quit');
+        for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
     });
     app.on('activate', () => {
         if (app.isReady() && !win && !quitting) focusWindow();

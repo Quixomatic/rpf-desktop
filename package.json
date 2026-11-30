@@ -11,9 +11,13 @@
         "dev": "bun run scripts/build.ts && bun run scripts/start.ts",
         "start": "bun run scripts/start.ts",
         "typecheck": "bunx tsc --noEmit -p tsconfig.json",
-        "test": "bun run test/backend.ts && bun run test/units.ts && bun run test/bootstrap.ts",
+        "test": "bun run test/backend.ts && bun run test/units.ts && bun run test/updates.ts && bun run test/bootstrap.ts",
+        "mock-update-server": "bun run scripts/mock-update-server.ts",
         "dist": "bun run scripts/build-desktop-artifact.ts",
         "icons": "electron scripts/render-icons.mjs"
+    },
+    "dependencies": {
+        "electron-updater": "6.8.9"
     },
     "devDependencies": {
         "@electron/asar": "4.3.4",
@@ -27,5 +31,9 @@
     "trustedDependencies": [
         "electron",
         "esbuild"
-    ]
+    ],
+    "patchedDependencies": {
+        "app-builder-lib@26.16.1": "patches/app-builder-lib@26.16.1.patch",
+        "electron-updater@6.8.9": "patches/electron-updater@6.8.9.patch"
+    }
 }
