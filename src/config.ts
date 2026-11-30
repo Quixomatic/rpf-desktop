@@ -7,7 +7,7 @@ export const APP_IDENTITY = {
     /** What the window title, menus and (later) the installer call the app. */
     productName: 'React Portal Forge',
     /** The OS-level app id (Windows AppUserModelID, macOS bundle id). */
-    appId: 'com.turboforge.forge',
+    appId: 'com.turboforge.rpf',
     /** The deep-link scheme (`rpforge://open?dir=...`), registered in D2. */
     scheme: 'rpforge',
 } as const;
