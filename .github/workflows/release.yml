@@ -1,0 +1,98 @@
+# Builds the installers on each OS when a version tag (v1.2.3) is pushed and publishes them, with electron-updater's
+# feed files (latest*.yml), as a GitHub release of this repository: the app's auto-update reads its feed from here.
+# Signing (Azure Artifact Signing on Windows, Developer ID + notarization on macOS) comes in through repository
+# secrets once they exist; without them the installers are unsigned.
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-core
+          path: rpf-core
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-dev-host
+          path: rpf-dev-host
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-mcp
+          path: rpf-mcp
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-cli
+          path: rpf-cli
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-forge
+          path: rpf-forge
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          repository: Quixomatic/rpf-desktop
+          path: rpf-desktop
+      - name: Workspace file (the TurboForge layout)
+        shell: bash
+        run: |
+          cat > pnpm-workspace.yaml <<'YAML'
+          packages:
+            - rpf-core
+            - rpf-dev-host
+            - rpf-mcp
+            - rpf-cli
+            - rpf-forge
+            - rpf-desktop
+
+          publicHoistPattern: []
+
+          allowBuilds:
+            esbuild: true
+            electron: true
+            '@lydell/node-pty': true
+            '@napi-rs/keyring': true
+            bun: true
+            electron-winstaller: false
+
+          patchedDependencies:
+            app-builder-lib@26.16.1: rpf-desktop/patches/app-builder-lib@26.16.1.patch
+            electron-updater@6.8.9: rpf-desktop/patches/electron-updater@6.8.9.patch
+          YAML
+          echo '{ "name": "ci-workspace", "private": true }' > package.json
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - run: pnpm install --no-frozen-lockfile
+      - name: The tag matches package.json
+        working-directory: rpf-desktop
+        shell: bash
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - name: Installers
+        working-directory: rpf-desktop
+        run: pnpm run dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rpf-desktop/release/*.exe
+            rpf-desktop/release/*.dmg
+            rpf-desktop/release/*.zip
+            rpf-desktop/release/*.blockmap
+            rpf-desktop/release/latest*.yml

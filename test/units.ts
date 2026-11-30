@@ -9,12 +9,12 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DeepLinkQueue, findDeepLinkArg, parseDeepLink, type DeepLink } from '../src/activation.ts';
-import { mergeEnv } from '../src/backend.ts';
-import { esbuildBinaryIn, resolveLayout, unpackedPath } from '../src/environment.ts';
-import { logFileName, openDesktopLog, staleLogs } from '../src/logs.ts';
-import { buildMenuTemplate, nextZoomLevel, type MenuHandlers } from '../src/menu.ts';
-import { errorPage, esc, windowTitle } from '../src/pages.ts';
+import { DeepLinkQueue, findDeepLinkArg, parseDeepLink, type DeepLink } from '#src/activation.ts';
+import { mergeEnv } from '#src/backend.ts';
+import { esbuildBinaryIn, resolveLayout, unpackedPath } from '#src/environment.ts';
+import { logFileName, openDesktopLog, staleLogs } from '#src/logs.ts';
+import { buildMenuTemplate, nextZoomLevel, type MenuHandlers } from '#src/menu.ts';
+import { errorPage, esc, windowTitle } from '#src/pages.ts';
 import {
     discoverShellEnv,
     extractEnv,
@@ -22,7 +22,7 @@ import {
     mergePaths,
     posixCaptureCommand,
     windowsCaptureCommand,
-} from '../src/shell-env.ts';
+} from '#src/shell-env.ts';
 import {
     DEFAULT_WINDOW_SIZE,
     fitsWithin,
@@ -30,14 +30,14 @@ import {
     normalizeBounds,
     readWindowState,
     writeWindowState,
-} from '../src/window-state.ts';
+} from '#src/window-state.ts';
 import { createBuildConfig, FILE_EXCLUSIONS, TEST_IDENTITY } from '../scripts/build-desktop-artifact.ts';
 import {
     getInitialWindowBackgroundColor,
     getWindowTitleBarOptions,
     isDesktopTheme,
     macosWindowButtonPosition,
-} from '../src/window-chrome.ts';
+} from '#src/window-chrome.ts';
 
 let failures = 0;
 /** One assertion line. */

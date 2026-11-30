@@ -15,8 +15,8 @@ import {
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { confirmHolder, readForgeLock, type ForgeLock } from '@quixomatic/forge-core/forge-lock.ts';
-import { askHandoff, describeHolder, enterLink, readForgeKeys } from '../../rpforge/src/commands/forge-host.ts';
+import { confirmHolder, readForgeLock, type ForgeLock } from '@quixomatic/rpf-core/forge-lock.ts';
+import { askHandoff, describeHolder, enterLink, readForgeKeys } from '@quixomatic/rpf/src/commands/forge-host.ts';
 import { DeepLinkQueue, findDeepLinkArg, type DeepLink } from './activation.ts';
 import { BackendManager, type ConflictHolder, type ReadyInfo } from './backend.ts';
 import { IPC } from './channels.ts';

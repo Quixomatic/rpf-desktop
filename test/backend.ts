@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { BackendManager, type BackendOptions, type ReadyInfo } from '../src/backend.ts';
+import { BackendManager, type BackendOptions, type ReadyInfo } from '#src/backend.ts';
 
 let failures = 0;
 /** One assertion line. */

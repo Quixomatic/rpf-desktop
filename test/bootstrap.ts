@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { BackendManager, type ReadyInfo } from '../src/backend.ts';
+import { BackendManager, type ReadyInfo } from '#src/backend.ts';
 
 let failures = 0;
 /** One assertion line. */

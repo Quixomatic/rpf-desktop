@@ -44,7 +44,7 @@ import {
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { APP_IDENTITY, WINDOWS_PUBLISHER_NAMES } from '../src/config.ts';
+import { APP_IDENTITY, WINDOWS_PUBLISHER_NAMES } from '#src/config.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const RPF = resolve(ROOT, '..', 'rpforge');

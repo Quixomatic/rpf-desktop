@@ -19,16 +19,16 @@ import {
     UpdateService,
     whyUpdatesAreOff,
     readUpdateFeedConfig,
-} from '../src/updates/desktop-updates.ts';
-import { UpdaterOperationError, type ElectronUpdater } from '../src/updates/electron-updater.ts';
-import { RELAUNCH_ENV_MAX_AGE_MS, saveRelaunchEnv, takeRelaunchEnv } from '../src/updates/relaunch-env.ts';
-import { releaseNoteGroups, notesForOffer } from '../src/updates/release-notes.ts';
+} from '#src/updates/desktop-updates.ts';
+import { UpdaterOperationError, type ElectronUpdater } from '#src/updates/electron-updater.ts';
+import { RELAUNCH_ENV_MAX_AGE_MS, saveRelaunchEnv, takeRelaunchEnv } from '#src/updates/relaunch-env.ts';
+import { releaseNoteGroups, notesForOffer } from '#src/updates/release-notes.ts';
 import {
     startingUpdateState,
     nextUpdateState,
     unappliedTarget,
     type UpdateState,
-} from '../src/updates/update-machine.ts';
+} from '#src/updates/update-machine.ts';
 
 let failures = 0;
 /**

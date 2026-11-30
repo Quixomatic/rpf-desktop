@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Readable, Writable } from 'node:stream';
-import { killTree } from '../../forge-app/src/server/shutdown.ts';
+import { killTree } from '@quixomatic/rpf-forge/src/server/shutdown.ts';
 
 /**
  * The Forge server as a child of the app (.plans/forge-desktop.md §4.2, after the reference app's

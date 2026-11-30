@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { compareVersions } from '@quixomatic/forge-core/update/update-check.ts';
+import { compareVersions } from '@quixomatic/rpf-core/update/update-check.ts';
 import { UpdaterOperationError, type ElectronUpdater, type UpdaterFeed } from './electron-updater.ts';
 import { notesForOffer, releaseNoteGroups } from './release-notes.ts';
 import {

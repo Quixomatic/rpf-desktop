@@ -23,7 +23,7 @@ const common = {
     sourcemap: true,
     logLevel: 'info' as const,
     // rpf's sources import forge-core by package name (a workspace alias, not an installed package).
-    alias: { '@quixomatic/forge-core': CORE },
+    alias: { '@quixomatic/rpf-core': CORE },
 };
 await build({
     ...common,
