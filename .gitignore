@@ -1,3 +1,11 @@
+# Dependencies, builds, local settings
+node_modules/
+dist/
+*.tgz
+*.tsbuildinfo
+.env
+.DS_Store
+
 # Built main process and preload (bun run build)
 dist-electron/
 
