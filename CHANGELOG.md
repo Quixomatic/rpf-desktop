@@ -15,6 +15,8 @@ every release round gives all of them the same version.
   make a draft test prerelease (`ci-<run id>`).
 - One update feed per platform: `scripts/update-manifests.ts` merges same-named `latest*.yml` from several build jobs
   and checks every manifest's sizes and sha512 hashes against the released (signed) files.
+- The macOS build no longer fails on its icon: electron-builder's tool cache under `stage/` is marked CommonJS (the
+  package is an ES module, so Node loaded the downloaded icon tool as one).
 - macOS signing and notarization run once the Apple secrets exist. Until then the macOS build is made but left off the
   release, since an unsigned Mac app can't install updates.
 

@@ -615,6 +615,9 @@ async function main(): Promise<void> {
         copyForgePackage(join(app, 'node_modules'));
     }
 
+    // The tool cache and temp folder live under this "type": "module" package, so Node would load the CommonJS helper
+    // scripts electron-builder downloads there (the macOS icon tool) as ES modules and fail; mark the folder CommonJS.
+    writeFileSync(join(work, 'package.json'), '{ "type": "commonjs" }\n');
     // electron-builder reads empty signing variables as "on"; unsigned builds must not discover a certificate.
     const env: NodeJS.ProcessEnv = {
         ...process.env,
