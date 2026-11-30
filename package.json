@@ -1,6 +1,6 @@
 {
     "name": "@quixomatic/forge-desktop",
-    "version": "0.0.0",
+    "version": "0.1.0",
     "private": true,
     "description": "The Forge desktop app (Electron): runs rpf's Forge server as a child of the app binary (ELECTRON_RUN_AS_NODE) and shows it in a window, the way T3 Code's desktop app does (.plans/forge-desktop.md). Proprietary; never published to npm.",
     "license": "UNLICENSED",
@@ -11,12 +11,16 @@
         "dev": "bun run scripts/build.ts && bun run scripts/start.ts",
         "start": "bun run scripts/start.ts",
         "typecheck": "bunx tsc --noEmit -p tsconfig.json",
-        "test": "bun run test/backend.ts && bun run test/bootstrap.ts"
+        "test": "bun run test/backend.ts && bun run test/units.ts && bun run test/bootstrap.ts",
+        "dist": "bun run scripts/build-desktop-artifact.ts",
+        "icons": "electron scripts/render-icons.mjs"
     },
     "devDependencies": {
+        "@electron/asar": "4.3.4",
         "@types/bun": "1.3.4",
         "@types/node": "24.10.1",
         "electron": "44.10.1",
+        "electron-builder": "26.16.1",
         "esbuild": "0.28.2",
         "typescript": "5.9.3"
     },

@@ -1,2 +1,7 @@
 # Built main process and preload (bun run build)
 dist-electron/
+
+# Installers and unpacked builds (bun run dist)
+release/
+# Build stage, electron-builder temp files and tool cache (bun run dist)
+stage/

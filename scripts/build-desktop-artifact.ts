@@ -1,0 +1,552 @@
+/**
+ * Builds the desktop app's installers with electron-builder (.plans/forge-desktop.md §4.5, §4.8, D3), after the
+ * reference app's scripts/build-desktop-artifact.ts:
+ *
+ * 1. builds rpf (which builds forge-app and dev-host) and this package's main process, unless --skip-build;
+ * 2. stages the app in a temp folder: package.json (with the electron-builder config), dist-electron, resources;
+ * 3. stages the bundled rpf (its dist, skills, examples, assets and production node_modules, installed from rpf's own
+ *    lockfile for the target OS/CPU):
+ *    - Windows: packed into a sidecar `rpf.asar` with native code (.node/.dll/.exe) in `rpf.asar.unpacked`, shipped
+ *      as an extra resource (NSIS installs one archive much faster than thousands of loose files);
+ *    - macOS / Linux: inside the app at `rpf/`, its packages merged into the app's dependencies (electron-builder
+ *      packs them into app.asar and its smart unpack moves native code out);
+ *    the Agent SDK's bundled Claude Code builds (`@anthropic-ai/claude-agent-sdk-*`) are left out: the app runs the
+ *    user's `claude`;
+ * 4. runs electron-builder (`--publish never`), checks the Windows payload, copies the artifacts out and prints a size
+ *    report.
+ *
+ *   bun run dist                                   this OS's installer (Windows: NSIS .exe; macOS: DMG + zip)
+ *   bun run scripts/build-desktop-artifact.ts --platform win --arch x64 --target nsis|dir
+ *       [--skip-build] [--keep-stage] [--output-dir <dir>] [--version <x.y.z>] [--signed] [--layout sidecar|merged]
+ *
+ * --layout merged stages the macOS/Linux layout on Windows (a `dir` build checks it without a Mac). Signing (D4) is
+ * configured but only used with --signed and the CI's secrets; this script never publishes.
+ */
+import { createPackageWithOptions, getRawHeader, statFile } from '@electron/asar';
+import { spawnSync } from 'node:child_process';
+import {
+    cpSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    writeFileSync,
+} from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { APP_IDENTITY } from '../src/config.ts';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const RPF = resolve(ROOT, '..', 'rpforge');
+
+export type Platform = 'win' | 'mac' | 'linux';
+export type Arch = 'x64' | 'arm64';
+
+/** The sidecar archive's name in resources/ (Windows). */
+export const RPF_SIDECAR = 'rpf.asar';
+/** Native code that needs a real path: unpacked next to the archive (the reference app's Windows glob). */
+export const NATIVE_UNPACK_GLOB = '{**/*.node,**/*.dll,**/*.exe,**/*.so,**/*.so.*,**/*.dylib}';
+/** Left out of every package: the SDK's bundled Claude Code builds, source maps, CommonJS type files. */
+export const FILE_EXCLUSIONS = [
+    // The installed Claude CLI is used; the SDK's optional bundled executables are left out, its JavaScript stays.
+    '!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*',
+    '!**/*.map',
+    '!**/*.d.cts',
+    // Debug symbols of the terminal addon: not needed to run, 10 MB.
+    '!**/*.pdb',
+    '!prod-resources',
+    '!prod-resources/**/*',
+] as const;
+/** The same exclusions as globs for the sidecar archive (no `!`), plus npm's .bin shims (links asar can't hold). */
+export const SIDECAR_IGNORE_GLOBS = [
+    '**/node_modules/@anthropic-ai/claude-agent-sdk-*',
+    '**/node_modules/@anthropic-ai/claude-agent-sdk-*/**',
+    '**/node_modules/.bin',
+    '**/node_modules/.bin/**',
+    '**/*.map',
+    '**/*.d.cts',
+    '**/*.pdb',
+    'bun.lock',
+] as const;
+/** The reference app's ceiling on loose files in the Windows payload (NSIS speed). */
+export const WINDOWS_PAYLOAD_FILE_LIMIT = 80;
+/** macOS: the other arch's prebuilds aren't needed in a single-arch app (and macOS 27+ warns about them). */
+export function macExclusions(arch: Arch): string[] {
+    return [`!**/node_modules/**/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`];
+}
+
+/** The artifact name (no spaces: GitHub release assets and update feeds). */
+const ARTIFACT_STEM = APP_IDENTITY.productName.replace(/\s+/g, '-');
+
+/**
+ * The electron-builder configuration (the reference app's createBuildConfig, for Forge's needs).
+ * @param platform the target OS
+ * @param target the target (nsis, dmg, AppImage, dir)
+ * @param version the app version
+ * @param signed whether to sign (D4: Azure Artifact Signing on Windows, Developer ID on macOS)
+ * @param arch the CPU
+ * @param layout where rpf goes: the Windows sidecar, or merged into the app (macOS/Linux)
+ * @returns the `build` object of the staged package.json
+ */
+export function createBuildConfig(
+    platform: Platform,
+    target: string,
+    version: string,
+    signed: boolean,
+    arch: Arch,
+    layout: 'sidecar' | 'merged' = platform === 'win' ? 'sidecar' : 'merged'
+): Record<string, unknown> {
+    const config: Record<string, unknown> = {
+        appId: APP_IDENTITY.appId,
+        productName: APP_IDENTITY.productName,
+        artifactName: `${ARTIFACT_STEM}-\${version}-\${arch}.\${ext}`,
+        copyright: `Copyright © ${new Date().getFullYear()} ${APP_IDENTITY.author}`,
+        electronLanguages: ['en-US'],
+        // runAsNode stays on: the app runs its server and the server's `rpf mcp` children by running this binary as
+        // Node. That mode still accepts inspector flags, so those are off.
+        electronFuses: {
+            enableNodeCliInspectArguments: false,
+            // Nothing signs an unsigned macOS build after the fuse flip, which voids its ad hoc signature.
+            resetAdHocDarwinSignature: platform === 'mac' && !signed,
+        },
+        // Native modules are N-API prebuilds (node-pty, keyring) or executables (esbuild): nothing to rebuild.
+        npmRebuild: false,
+        files: [...FILE_EXCLUSIONS, ...(platform === 'mac' ? macExclusions(arch) : [])],
+        directories: { buildResources: 'resources', output: 'dist' },
+        ...(layout === 'sidecar'
+            ? {
+                  // Smart unpack off: native packages' JS stays archived; natives (if any) are unpacked by the glob.
+                  asar: { smartUnpack: false },
+                  asarUnpack: [NATIVE_UNPACK_GLOB],
+                  extraResources: [
+                      {
+                          from: 'prod-resources/rpf',
+                          to: '.',
+                          filter: [RPF_SIDECAR, `${RPF_SIDECAR}.unpacked/**/*`],
+                      },
+                  ],
+              }
+            : {}),
+        protocols: [{ name: APP_IDENTITY.productName, schemes: [APP_IDENTITY.scheme] }],
+        // The update feed (D5): the public releases-only repo. Writes app-update.yml and latest*.yml; never uploads
+        // from here (--publish never).
+        publish: [
+            {
+                provider: 'github',
+                owner: APP_IDENTITY.releases.owner,
+                repo: APP_IDENTITY.releases.repo,
+                releaseType: 'release',
+            },
+        ],
+    };
+    if (platform === 'mac') {
+        config.mac = {
+            target: target === 'dmg' ? ['dmg', 'zip'] : [target],
+            // electron-builder makes the .icns from the 1024 px PNG.
+            icon: 'icon.png',
+            category: 'public.app-category.developer-tools',
+            hardenedRuntime: true,
+            extendInfo: {
+                NSLocalNetworkUsageDescription:
+                    'React Portal Forge connects to dev servers and devices on your local network for previews and commands you run.',
+                NSAppleEventsUsageDescription:
+                    'Commands you run in React Portal Forge terminals and agents may control other apps.',
+                NSCameraUsageDescription:
+                    'Commands you run in React Portal Forge terminals and agents may use the camera.',
+                NSMicrophoneUsageDescription:
+                    'Commands you run in React Portal Forge terminals and agents may use the microphone.',
+            },
+            // D4: Developer ID signing + notarization in CI (certificate and API key from secrets); unsigned builds turn
+            // certificate discovery off through the environment instead (see main()).
+            ...(signed ? { notarize: true } : {}),
+        };
+        if (target === 'dmg')
+            config.dmg = {
+                // Finder caches DMG window settings by volume name; each version gets its own.
+                title: `${APP_IDENTITY.productName} ${version} Installer`,
+                window: { width: 640, height: 432 },
+                contents: [
+                    { x: 166, y: 214, type: 'file' },
+                    { x: 474, y: 214, type: 'link', path: '/Applications' },
+                ],
+                iconSize: 120,
+                iconTextSize: 12,
+            };
+    }
+    if (platform === 'linux') {
+        // Pin the static AppImage runtime so hosts with only FUSE 3 don't need libfuse2.
+        config.toolsets = { appimage: '1.0.3' };
+        config.linux = {
+            target: target === 'AppImage' ? ['AppImage', 'deb'] : [target],
+            executableName: APP_IDENTITY.executableName,
+            icon: 'icon.png',
+            category: 'Development',
+            synopsis: APP_IDENTITY.description,
+            maintainer: `${APP_IDENTITY.author} <support@turboforge.dev>`,
+            desktop: { entry: { StartupWMClass: APP_IDENTITY.productName } },
+        };
+        // electron-updater replaces an AppImage in place only when its name has no version.
+        config.appImage = { artifactName: `${ARTIFACT_STEM}-\${arch}.\${ext}` };
+        config.deb = {
+            depends: [
+                'libasound2t64 | libasound2',
+                'libatspi2.0-0t64 | libatspi2.0-0',
+                'libgbm1',
+                'libgtk-3-0t64 | libgtk-3-0',
+                'libnotify4',
+                'libnss3',
+                'libsecret-1-0',
+                'libuuid1',
+                'libxss1',
+                'libxtst6',
+                'xdg-utils',
+            ],
+        };
+    }
+    if (platform === 'win') {
+        config.nsis = {
+            // Per-user, no UAC (electron-builder's one-click default: %LOCALAPPDATA%\Programs\<name>).
+            oneClick: true,
+            perMachine: false,
+            differentialPackage: true,
+            include: 'resources/installer.nsh',
+        };
+        const win: Record<string, unknown> = {
+            target: [target],
+            icon: 'icon.ico',
+            // Smart App Control checks unpacked native libraries on their own: sign them too.
+            signExts: ['.node', '.dll'],
+            // Resource editing sets the exe's icon and version info even when signing is off.
+            signAndEditExecutable: true,
+        };
+        if (signed) {
+            // D4: Azure Artifact Signing (the ChannelGuide setup), values from the CI's secrets.
+            win.azureSignOptions = {
+                endpoint: process.env.AZURE_SIGNING_ENDPOINT,
+                codeSigningAccountName: process.env.AZURE_SIGNING_ACCOUNT,
+                certificateProfileName: process.env.AZURE_SIGNING_PROFILE,
+                publisherName: process.env.AZURE_SIGNING_PUBLISHER,
+            };
+        }
+        config.win = win;
+    }
+    return config;
+}
+
+/**
+ * Runs a command, streaming its output; exits the script when it fails.
+ * @param cmd the executable
+ * @param args its arguments
+ * @param cwd where
+ * @param env its environment (default: this process's)
+ */
+function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env): void {
+    console.log(`[desktop-artifact] ${cmd} ${args.join(' ')}  (in ${cwd})`);
+    const r = spawnSync(cmd, args, {
+        cwd,
+        env,
+        stdio: 'inherit',
+        shell: process.platform === 'win32' && !cmd.endsWith('.exe'),
+    });
+    if (r.status !== 0) {
+        console.error(`[desktop-artifact] failed: ${cmd} ${args.join(' ')} (exit ${r.status ?? r.signal})`);
+        process.exit(1);
+    }
+}
+
+/**
+ * Copies rpf's package (what npm publishes, minus the npm self-update helper: the app updates itself) into a folder.
+ * @param to the destination
+ */
+function copyRpfPackage(to: string): void {
+    mkdirSync(to, { recursive: true });
+    for (const name of ['dist', 'skills', 'examples', 'assets', 'package.json', 'bun.lock', 'LICENSE', 'README.md'])
+        if (existsSync(join(RPF, name)))
+            cpSync(join(RPF, name), join(to, name), {
+                recursive: true,
+                filter: (src) => !src.endsWith('.map') && !src.endsWith(`${sep}update-helper.mjs`),
+            });
+}
+
+/**
+ * Installs rpf's production dependencies for the target OS/CPU (rpf's own lockfile, so the versions are the ones
+ * rpf's tests ran with; lifecycle scripts don't run, as nothing in rpf's tree needs one).
+ * @param dir the folder with rpf's package.json and bun.lock
+ * @param platform the target OS
+ * @param arch the target CPU
+ * @param frozen whether the lockfile must match (true when the package.json is rpf's own)
+ */
+function installProduction(dir: string, platform: Platform, arch: Arch, frozen: boolean): void {
+    const os = platform === 'win' ? 'win32' : platform === 'mac' ? 'darwin' : 'linux';
+    run(
+        'bun',
+        [
+            'install',
+            '--production',
+            '--linker=hoisted',
+            `--os=${os}`,
+            `--cpu=${arch}`,
+            '--ignore-scripts',
+            ...(frozen ? ['--frozen-lockfile'] : []),
+        ],
+        dir
+    );
+}
+
+/**
+ * The files an asar archive marks as unpacked.
+ * @param dir a header directory node
+ * @param base its path
+ * @param out the list
+ */
+function unpackedEntries(dir: any, base = '', out: string[] = []): string[] {
+    for (const [name, entry] of Object.entries<any>(dir.files || {})) {
+        const p = base ? `${base}/${name}` : name;
+        if (entry.files) unpackedEntries(entry, p, out);
+        else if (entry.unpacked) out.push(p);
+    }
+    return out;
+}
+
+/**
+ * Packs the staged rpf into the Windows sidecar archive, with native code unpacked beside it.
+ * @param from the staged rpf folder
+ * @param asarPath where the archive goes
+ */
+async function packSidecar(from: string, asarPath: string): Promise<void> {
+    mkdirSync(dirname(asarPath), { recursive: true });
+    await createPackageWithOptions(from, asarPath, {
+        dot: true,
+        unpack: NATIVE_UNPACK_GLOB,
+        // glob resolves ignores against the cwd; anchor them at the source.
+        globOptions: { cwd: from, ignore: [...SIDECAR_IGNORE_GLOBS] },
+    } as any);
+    if (!existsSync(`${asarPath}.unpacked`)) throw new Error(`No native files were unpacked next to ${asarPath}`);
+}
+
+/**
+ * Counts files under a folder.
+ * @param dir the folder
+ */
+function countFiles(dir: string): number {
+    let n = 0;
+    for (const e of readdirSync(dir, { withFileTypes: true })) n += e.isDirectory() ? countFiles(join(dir, e.name)) : 1;
+    return n;
+}
+
+/**
+ * A folder's size in bytes.
+ * @param p a file or folder
+ */
+function sizeOf(p: string): number {
+    const s = statSync(p);
+    if (!s.isDirectory()) return s.size;
+    let n = 0;
+    for (const e of readdirSync(p)) n += sizeOf(join(p, e));
+    return n;
+}
+
+/** Bytes → "12.3 MB". */
+const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+/**
+ * Checks the Windows payload (the reference app's validateWindowsPackagedPayload): the sidecar holds rpf's CLI, every
+ * file it marks unpacked exists, the esbuild, terminal and keyring natives are there, and the loose file count stays
+ * under the ceiling.
+ * @param unpackedDir dist/win-unpacked
+ * @returns the unpacked files, for the report
+ */
+export function validateWindowsPayload(unpackedDir: string, arch: Arch): string[] {
+    const resources = join(unpackedDir, 'resources');
+    const asarPath = join(resources, RPF_SIDECAR);
+    if (!existsSync(asarPath)) throw new Error(`${RPF_SIDECAR} is missing from ${resources}`);
+    statFile(asarPath, join('dist', 'cli.mjs'));
+    const unpacked = unpackedEntries(getRawHeader(asarPath).header).sort();
+    const missing = unpacked.filter((f) => !existsSync(join(resources, `${RPF_SIDECAR}.unpacked`, ...f.split('/'))));
+    if (missing.length) throw new Error(`Unpacked native files are missing: ${missing.join(', ')}`);
+    const required = [
+        `node_modules/@esbuild/win32-${arch}/esbuild.exe`,
+        `node_modules/@lydell/node-pty-win32-${arch}/conpty.node`,
+        `node_modules/@napi-rs/keyring-win32-${arch}-msvc/keyring.win32-${arch}-msvc.node`,
+    ];
+    const absent = required.filter((f) => !unpacked.includes(f));
+    if (absent.length) throw new Error(`Native files that must be unpacked aren't: ${absent.join(', ')}`);
+    const claude = unpacked.filter((f) => f.includes('claude-agent-sdk-'));
+    if (claude.length) throw new Error(`The SDK's bundled Claude Code got in: ${claude.join(', ')}`);
+    const files = countFiles(unpackedDir);
+    if (files > WINDOWS_PAYLOAD_FILE_LIMIT)
+        throw new Error(`The Windows payload has ${files} loose files (limit ${WINDOWS_PAYLOAD_FILE_LIMIT}).`);
+    return unpacked;
+}
+
+/** The script. */
+async function main(): Promise<void> {
+    const { values } = parseArgs({
+        options: {
+            platform: { type: 'string' },
+            arch: { type: 'string' },
+            target: { type: 'string' },
+            version: { type: 'string' },
+            'output-dir': { type: 'string' },
+            'skip-build': { type: 'boolean' },
+            'keep-stage': { type: 'boolean' },
+            signed: { type: 'boolean' },
+            layout: { type: 'string' },
+        },
+    });
+    const host: Platform = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : 'linux';
+    const platform = (values.platform || host) as Platform;
+    const arch = (values.arch || (process.arch === 'arm64' ? 'arm64' : 'x64')) as Arch;
+    const target = values.target || (platform === 'win' ? 'nsis' : platform === 'mac' ? 'dmg' : 'AppImage');
+    const layout = (values.layout || (platform === 'win' ? 'sidecar' : 'merged')) as 'sidecar' | 'merged';
+    const signed = !!values.signed;
+    const desktopPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const rpfPkg = JSON.parse(readFileSync(join(RPF, 'package.json'), 'utf8'));
+    const version = values.version || desktopPkg.version;
+    const outputDir = resolve(values['output-dir'] || join(ROOT, 'release'));
+    if (!['win', 'mac', 'linux'].includes(platform) || !['x64', 'arm64'].includes(arch))
+        throw new Error(`Unsupported platform/arch: ${platform}/${arch}`);
+    if (platform !== host && target !== 'dir')
+        console.warn(
+            `[desktop-artifact] Building ${platform} on ${host}: electron-builder may refuse (CI builds each OS on its own runner).`
+        );
+
+    if (!values['skip-build']) {
+        run('bun', ['run', 'build'], RPF);
+        run('bun', ['run', 'build'], ROOT);
+    }
+    for (const p of [
+        join(RPF, 'dist', 'cli.mjs'),
+        join(RPF, 'assets', 'forge-app', 'server.mjs'),
+        join(ROOT, 'dist-electron', 'main.cjs'),
+    ])
+        if (!existsSync(p)) throw new Error(`Missing build output: ${p} (run without --skip-build)`);
+
+    // Everything the build writes (the stage, electron-builder's temp files and tool cache, the installers) stays in
+    // this package (gitignored): antivirus flags freshly built executables in %TEMP%, and the repo folder is the one
+    // excluded from scanning on the build machine.
+    // Not a dot folder: asar's unpack globs are matched against full paths, and `**` skips dot segments.
+    const work = join(ROOT, 'stage');
+    mkdirSync(join(work, 'tmp'), { recursive: true });
+    const stageRoot = mkdtempSync(join(work, `${platform}-${arch}-`));
+    const app = join(stageRoot, 'app');
+    console.log(`[desktop-artifact] Staging in ${stageRoot} (${platform}/${arch}/${target}, ${layout}, v${version})`);
+    mkdirSync(app, { recursive: true });
+    cpSync(join(ROOT, 'dist-electron'), join(app, 'dist-electron'), {
+        recursive: true,
+        filter: (src) => !src.endsWith('.map'),
+    });
+    cpSync(join(ROOT, 'resources'), join(app, 'resources'), { recursive: true });
+
+    let dependencies: Record<string, string> = {};
+    if (layout === 'sidecar') {
+        const sidecar = join(stageRoot, 'rpf');
+        copyRpfPackage(sidecar);
+        installProduction(sidecar, platform, arch, true);
+        await packSidecar(sidecar, join(app, 'prod-resources', 'rpf', RPF_SIDECAR));
+        console.log(
+            `[desktop-artifact] Packed ${RPF_SIDECAR} (${mb(statSync(join(app, 'prod-resources', 'rpf', RPF_SIDECAR)).size)})`
+        );
+    } else {
+        copyRpfPackage(join(app, 'rpf'));
+        // The app's package.json is the one installed from; rpf's lockfile doesn't apply to it.
+        rmSync(join(app, 'rpf', 'bun.lock'), { force: true });
+        dependencies = { ...rpfPkg.dependencies };
+    }
+
+    const stagePkg = {
+        name: APP_IDENTITY.executableName,
+        productName: APP_IDENTITY.productName,
+        version,
+        private: true,
+        description: APP_IDENTITY.description,
+        author: APP_IDENTITY.author,
+        license: 'UNLICENSED',
+        main: 'dist-electron/main.cjs',
+        // For logs and About: which rpf this build bundles.
+        rpfVersion: rpfPkg.version,
+        build: createBuildConfig(platform, target, version, signed, arch, layout),
+        dependencies,
+        devDependencies: { electron: desktopPkg.devDependencies.electron },
+    };
+    writeFileSync(join(app, 'package.json'), JSON.stringify(stagePkg, null, 4) + '\n');
+    if (layout === 'merged') installProduction(app, platform, arch, false);
+
+    // electron-builder reads empty signing variables as "on"; unsigned builds must not discover a certificate.
+    const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TMP: join(work, 'tmp'),
+        TEMP: join(work, 'tmp'),
+        TMPDIR: join(work, 'tmp'),
+        ELECTRON_BUILDER_CACHE: process.env.ELECTRON_BUILDER_CACHE || join(work, 'cache'),
+    };
+    for (const [k, v] of Object.entries(env)) if (v === '') delete env[k];
+    if (platform === 'win') {
+        delete env.CSC_LINK;
+        delete env.CSC_KEY_PASSWORD;
+    }
+    if (!signed) {
+        env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+        delete env.CSC_LINK;
+        delete env.CSC_KEY_PASSWORD;
+        delete env.APPLE_API_KEY;
+        delete env.APPLE_API_KEY_ID;
+        delete env.APPLE_API_ISSUER;
+    }
+    const builder = join(
+        ROOT,
+        'node_modules',
+        '.bin',
+        process.platform === 'win32' ? 'electron-builder.exe' : 'electron-builder'
+    );
+    const builderCmd = existsSync(builder) ? builder : join(ROOT, 'node_modules', '.bin', 'electron-builder');
+    run(builderCmd, ['--projectDir', app, `--${platform}`, target, `--${arch}`, '--publish', 'never'], ROOT, env);
+
+    const dist = join(app, 'dist');
+    const unpackedDir = readdirSync(dist)
+        .map((n) => join(dist, n))
+        .find((p) => p.endsWith('-unpacked') && statSync(p).isDirectory());
+    let unpackedList: string[] = [];
+    if (platform === 'win' && unpackedDir && layout === 'sidecar')
+        unpackedList = validateWindowsPayload(unpackedDir, arch);
+
+    // Copy the artifacts out (installers, blockmaps, update manifests; the unpacked folder for `dir` builds).
+    mkdirSync(outputDir, { recursive: true });
+    const copied: string[] = [];
+    for (const n of readdirSync(dist)) {
+        const from = join(dist, n);
+        const isDir = statSync(from).isDirectory();
+        if (isDir && target !== 'dir') continue;
+        if (n === 'builder-debug.yml' || n === 'builder-effective-config.yaml') continue;
+        const to = join(outputDir, n);
+        rmSync(to, { recursive: true, force: true });
+        cpSync(from, to, { recursive: true });
+        copied.push(to);
+    }
+
+    console.log('\n[desktop-artifact] Size report');
+    for (const p of copied) console.log(`  ${relative(outputDir, p).padEnd(48)} ${mb(sizeOf(p))}`);
+    if (unpackedDir) {
+        const res = join(unpackedDir, 'resources');
+        console.log(`  installed size (${relative(dist, unpackedDir)})`.padEnd(50) + ` ${mb(sizeOf(unpackedDir))}`);
+        for (const n of readdirSync(res)) console.log(`    resources/${n}`.padEnd(50) + ` ${mb(sizeOf(join(res, n)))}`);
+        console.log(`    loose files: ${countFiles(unpackedDir)}`);
+    }
+    if (unpackedList.length) {
+        console.log(`  ${RPF_SIDECAR}.unpacked (${unpackedList.length} files):`);
+        for (const f of unpackedList) console.log(`    ${f}`);
+    }
+    if (values['keep-stage']) console.log(`\n[desktop-artifact] Stage kept: ${stageRoot}`);
+    else rmSync(stageRoot, { recursive: true, force: true, maxRetries: 5 });
+    console.log(`\n[desktop-artifact] Done: ${outputDir}`);
+}
+
+if (import.meta.main)
+    await main().catch((e) => {
+        console.error(`[desktop-artifact] ${(e as Error).stack || e}`);
+        process.exit(1);
+    });

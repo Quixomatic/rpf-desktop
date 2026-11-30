@@ -20,6 +20,32 @@ import type { Readable, Writable } from 'node:stream';
  * This module is Electron-free so tests drive it with plain Node children.
  */
 
+/**
+ * The child's environment: the app's, with the extra values on top. Windows names are case-insensitive, but a plain
+ * object isn't: an extra `PATH` next to the inherited `Path` would give the child two, and which one wins is up to
+ * the OS, so on Windows an extra value replaces every differently-cased copy.
+ * @param base the app's environment
+ * @param extra the values to set (undefined removes)
+ * @param platform the OS
+ * @returns a clean string map
+ */
+export function mergeEnv(
+    base: NodeJS.ProcessEnv,
+    extra: Record<string, string | undefined>,
+    platform: NodeJS.Platform
+): Record<string, string> {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(base)) if (typeof v === 'string') env[k] = v;
+    for (const [k, v] of Object.entries(extra)) {
+        if (platform === 'win32') {
+            for (const existing of Object.keys(env))
+                if (existing.toLowerCase() === k.toLowerCase()) delete env[existing];
+        } else delete env[k];
+        if (typeof v === 'string') env[k] = v;
+    }
+    return env;
+}
+
 /** The settings line on fd 3 (rpforge's DesktopBootstrap). */
 export interface BootstrapSettings {
     version: 1;
@@ -142,8 +168,7 @@ export class BackendManager extends EventEmitter {
     /** Spawns one server run and wires its pipes. */
     private spawnChild(): void {
         this.setStatus(this.attempt ? 'restarting' : 'starting');
-        const env: Record<string, string> = {};
-        for (const [k, v] of Object.entries({ ...process.env, ...this.o.env })) if (typeof v === 'string') env[k] = v;
+        const env = mergeEnv(process.env, this.o.env ?? {}, process.platform);
         // The app's binary is Node for this child (and for the `rpf mcp` children it starts with process.execPath).
         env.ELECTRON_RUN_AS_NODE = '1';
         const child = spawn(this.o.executable, [this.o.entry, 'forge', '--bootstrap-fd', '3'], {

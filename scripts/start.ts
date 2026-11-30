@@ -15,7 +15,8 @@ const electron = createRequire(import.meta.url)('electron') as string;
 const env = { ...process.env };
 // A shell that itself runs as Node would turn the app into plain Node.
 delete env.ELECTRON_RUN_AS_NODE;
-const child = spawn(electron, [join(ROOT, 'dist-electron', 'main.cjs'), ...process.argv.slice(2)], {
+// The package folder, not main.cjs: Electron then reads this package.json (main, and the version About shows).
+const child = spawn(electron, [ROOT, ...process.argv.slice(2)], {
     stdio: 'inherit',
     env,
 });

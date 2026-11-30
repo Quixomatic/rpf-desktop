@@ -1,0 +1,434 @@
+/**
+ * The desktop app's Electron-free logic: deep links (activation.ts), window state (window-state.ts), shell
+ * environment discovery (shell-env.ts, with a stand-in shell), the log's retention (logs.ts), the menu template
+ * (menu.ts), the packaged layout (environment.ts), the child's environment (backend.ts mergeEnv), and the
+ * electron-builder config (scripts/build-desktop-artifact.ts).
+ *
+ *   bun run test/units.ts
+ */
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DeepLinkQueue, findDeepLinkArg, parseDeepLink, type DeepLink } from '../src/activation.ts';
+import { mergeEnv } from '../src/backend.ts';
+import { esbuildBinaryIn, resolveLayout, unpackedPath } from '../src/environment.ts';
+import { logFileName, openDesktopLog, staleLogs } from '../src/logs.ts';
+import { buildMenuTemplate, nextZoomLevel, type MenuHandlers } from '../src/menu.ts';
+import { errorPage, esc, windowTitle } from '../src/pages.ts';
+import {
+    discoverShellEnv,
+    extractEnv,
+    knownWindowsCliDirs,
+    mergePaths,
+    posixCaptureCommand,
+    windowsCaptureCommand,
+} from '../src/shell-env.ts';
+import {
+    DEFAULT_WINDOW_SIZE,
+    fitsWithin,
+    initialBounds,
+    normalizeBounds,
+    readWindowState,
+    writeWindowState,
+} from '../src/window-state.ts';
+import { createBuildConfig, FILE_EXCLUSIONS } from '../scripts/build-desktop-artifact.ts';
+import {
+    getInitialWindowBackgroundColor,
+    getWindowTitleBarOptions,
+    isDesktopTheme,
+    macosWindowButtonPosition,
+} from '../src/window-chrome.ts';
+
+let failures = 0;
+/** One assertion line. */
+function ok(label: string, cond: unknown, detail?: unknown): void {
+    if (!cond) failures++;
+    console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${cond ? '' : '  ' + JSON.stringify(detail)}`);
+}
+const TMP = mkdtempSync(join(tmpdir(), 'forge-desktop-units-'));
+const abs = process.platform === 'win32' ? 'C:\\Users\\me\\proj' : '/home/me/proj';
+
+// ---- deep links
+ok(
+    'link: open with an absolute folder',
+    JSON.stringify(parseDeepLink(`rpforge://open?dir=${encodeURIComponent(abs)}`)) ===
+        JSON.stringify({ kind: 'open', dir: abs })
+);
+ok('link: open without the slashes', parseDeepLink(`rpforge:open?dir=${encodeURIComponent(abs)}`)?.kind === 'open');
+ok('link: a relative folder is refused', parseDeepLink('rpforge://open?dir=proj') === null);
+ok('link: open without a folder is refused', parseDeepLink('rpforge://open') === null);
+ok('link: bare scheme focuses', parseDeepLink('rpforge://')?.kind === 'focus');
+ok('link: focus at a page', (parseDeepLink('rpforge://focus?path=/p/abc') as any)?.path === '/p/abc');
+ok('link: enter is focus', parseDeepLink('rpforge://enter')?.kind === 'focus');
+ok(
+    'link: an off-site path is dropped, focus stays',
+    JSON.stringify(parseDeepLink('rpforge://focus?path=//evil.example/x')) === JSON.stringify({ kind: 'focus' })
+);
+ok('link: unknown action', parseDeepLink('rpforge://delete?dir=/x') === null);
+ok('link: other schemes', parseDeepLink('https://example.com/open?dir=/x') === null && parseDeepLink('nope') === null);
+ok(
+    'link: found among Chromium flags',
+    findDeepLinkArg(['app.exe', '--allow-file-access', 'rpforge://focus']) === 'rpforge://focus'
+);
+ok('link: none in plain argv', findDeepLinkArg(['app.exe', '--flag']) === undefined);
+{
+    const q = new DeepLinkQueue();
+    const got: DeepLink[] = [];
+    ok('queue: ignores other URLs', q.push('https://x') === false);
+    q.push('rpforge://focus');
+    q.push(`rpforge://open?dir=${encodeURIComponent(abs)}`);
+    ok('queue: nothing delivered before ready', got.length === 0);
+    q.ready((l) => got.push(l));
+    ok(
+        'queue: queued links delivered in order',
+        got.length === 2 && got[0]!.kind === 'focus' && got[1]!.kind === 'open'
+    );
+    q.push('rpforge://focus');
+    ok('queue: later links delivered at once', got.length === 3);
+    q.pause();
+    q.push('rpforge://focus');
+    ok('queue: paused links wait', got.length === 3);
+}
+
+// ---- window state
+const display = { x: 0, y: 0, width: 1920, height: 1080 };
+ok('bounds: inside fits', fitsWithin({ x: 10, y: 10, width: 800, height: 600 }, display));
+ok('bounds: 1 px past the edge still fits', fitsWithin({ x: -1, y: 0, width: 1922, height: 1080 }, display));
+ok('bounds: off screen does not', !fitsWithin({ x: 2500, y: 10, width: 800, height: 600 }, display));
+ok('bounds: too small is dropped', normalizeBounds({ x: 0, y: 0, width: 100, height: 100 }) === null);
+ok('bounds: junk is dropped', normalizeBounds({ x: 'a' }) === null && normalizeBounds(null) === null);
+ok('bounds: rounded', normalizeBounds({ x: 1.4, y: 2.6, width: 800.2, height: 600.7 })?.height === 601);
+const savedB = { x: 100, y: 100, width: 1200, height: 800 };
+ok('initial: saved frame on a connected display', initialBounds(savedB, [display]) === savedB);
+ok(
+    'initial: default when its display is gone',
+    initialBounds({ ...savedB, x: 3000 }, [display]) === DEFAULT_WINDOW_SIZE
+);
+ok('initial: default with nothing saved', initialBounds(null, [display]) === DEFAULT_WINDOW_SIZE);
+{
+    const f = join(TMP, 'ud', 'window-state.json');
+    ok('state: missing file reads empty', readWindowState(f).bounds === null);
+    writeWindowState(f, { bounds: savedB, maximized: true });
+    const back = readWindowState(f);
+    ok('state: round trip', back.maximized && back.bounds?.width === 1200 && !existsSync(f + '.tmp'));
+    writeFileSync(f, '{not json');
+    ok('state: a broken file reads empty', readWindowState(f).bounds === null);
+}
+
+// ---- shell environment
+{
+    const cmd = posixCaptureCommand(['PATH', 'CLAUDE_CONFIG_DIR']);
+    ok(
+        'posix capture: printenv between markers',
+        cmd.includes('printenv PATH') && cmd.includes('__RPFORGE_ENV_PATH_START__')
+    );
+    ok('windows capture: PATH from three scopes', windowsCaptureCommand(['PATH']).includes("'PATH','Machine'"));
+    let threw = false;
+    try {
+        posixCaptureCommand(['PATH; rm -rf /']);
+    } catch {
+        threw = true;
+    }
+    ok('capture: refuses a name that is not one', threw);
+    const out =
+        'profile noise\n__RPFORGE_ENV_PATH_START__\n/opt/homebrew/bin:/usr/bin\n__RPFORGE_ENV_PATH_END__\n' +
+        '__RPFORGE_ENV_CLAUDE_CONFIG_DIR_START__\n__RPFORGE_ENV_CLAUDE_CONFIG_DIR_END__\n';
+    const env = extractEnv(out, ['PATH', 'CLAUDE_CONFIG_DIR', 'LANG']);
+    ok(
+        'extract: values between markers, empty and absent dropped',
+        JSON.stringify(env) === JSON.stringify({ PATH: '/opt/homebrew/bin:/usr/bin' })
+    );
+    ok(
+        'merge (posix): order kept, duplicates dropped',
+        mergePaths('darwin', ['/a:/b', '/b:/c', undefined]) === '/a:/b:/c'
+    );
+    ok(
+        'merge (windows): case and trailing slash folded',
+        mergePaths('win32', ['C:\\A\\;C:\\b', 'c:\\a;C:\\B']) === 'C:\\A\\;C:\\b'
+    );
+    ok('merge: all empty', mergePaths('linux', ['', undefined]) === undefined);
+    ok(
+        'windows dirs: npm and .local/bin',
+        knownWindowsCliDirs({ APPDATA: 'A', USERPROFILE: 'U' }).join('|') ===
+            'A\\npm|U\\.local\\bin|U\\.bun\\bin|U\\scoop\\shims'
+    );
+
+    const posix = await discoverShellEnv(
+        'darwin',
+        { SHELL: '/bin/zsh', PATH: '/usr/bin', LANG: 'mine' },
+        async (exe, args) => {
+            ok('posix discovery: the login shell, interactive', exe === '/bin/zsh' && args[0] === '-ilc');
+            return (
+                '__RPFORGE_ENV_PATH_START__\n/Users/me/.local/bin:/usr/bin\n__RPFORGE_ENV_PATH_END__\n' +
+                '__RPFORGE_ENV_LANG_START__\nen_US.UTF-8\n__RPFORGE_ENV_LANG_END__\n' +
+                '__RPFORGE_ENV_CLAUDE_CONFIG_DIR_START__\n/Users/me/.claude_alt\n__RPFORGE_ENV_CLAUDE_CONFIG_DIR_END__\n'
+            );
+        }
+    );
+    ok("posix discovery: shell PATH first, the app's kept", posix.env.PATH === '/Users/me/.local/bin:/usr/bin');
+    ok('posix discovery: CLAUDE_CONFIG_DIR taken', posix.env.CLAUDE_CONFIG_DIR === '/Users/me/.claude_alt');
+    ok("posix discovery: the app's own value wins", posix.env.LANG === undefined);
+    const quiet = await discoverShellEnv('linux', { SHELL: '/bin/bash', PATH: '/usr/bin' }, async () => '');
+    ok(
+        'posix discovery: a silent shell keeps the app PATH',
+        quiet.env.PATH === '/usr/bin' && /none/.test(quiet.source)
+    );
+
+    const calls: string[][] = [];
+    const win = await discoverShellEnv('win32', { Path: 'C:\\Windows', APPDATA: 'C:\\AD' }, async (exe, args) => {
+        calls.push([exe, ...args]);
+        if (exe !== 'pwsh.exe') return '';
+        return args.includes('-NoProfile')
+            ? '__RPFORGE_ENV_PATH_START__\nC:\\Windows;C:\\Users\\me\\.local\\bin\n__RPFORGE_ENV_PATH_END__\n'
+            : '__RPFORGE_ENV_PATH_START__\nC:\\fnm;C:\\Windows\n__RPFORGE_ENV_PATH_END__\n';
+    });
+    ok(
+        'windows discovery: with and without the profile',
+        calls.some((c) => c.includes('-NoProfile')) && calls.some((c) => !c.includes('-NoProfile'))
+    );
+    ok(
+        'windows discovery: profile PATH, then CLI dirs, then registry PATH',
+        win.env.PATH === 'C:\\fnm;C:\\Windows;C:\\AD\\npm;C:\\Users\\me\\.local\\bin',
+        win.env.PATH
+    );
+}
+
+// ---- the child's environment
+{
+    const e = mergeEnv({ Path: 'C:\\old', A: '1', B: '2' }, { PATH: 'C:\\new', B: undefined }, 'win32');
+    ok('mergeEnv (windows): one PATH, differently-cased copy replaced', e.PATH === 'C:\\new' && !('Path' in e));
+    ok('mergeEnv: undefined removes', !('B' in e) && e.A === '1');
+    const p = mergeEnv({ Path: 'x' }, { PATH: 'y' }, 'linux');
+    ok('mergeEnv (posix): names are case-sensitive', p.Path === 'x' && p.PATH === 'y');
+}
+
+// ---- logs
+{
+    const now = new Date('2026-11-30T12:00:00Z');
+    ok('log name: per day', logFileName(now) === 'desktop-2026-11-30.log');
+    const stale = staleLogs(
+        ['desktop-2026-11-30.log', 'desktop-2026-11-17.log', 'desktop-2026-11-16.log', 'update-1.log', 'desktop-x.log'],
+        now,
+        14
+    );
+    ok(
+        'log retention: older than 14 days only, other logs untouched',
+        JSON.stringify(stale) === JSON.stringify(['desktop-2026-11-16.log'])
+    );
+    const dir = join(TMP, 'logs');
+    writeFileSync(join(TMP, 'placeholder'), '');
+    const log = openDesktopLog(dir, false);
+    writeFileSync(join(dir, 'desktop-2000-01-01.log'), 'old');
+    log.write('hello');
+    const again = openDesktopLog(dir, false);
+    ok(
+        'log: writes today and prunes old days on open',
+        existsSync(again.file) && !readdirSync(dir).includes('desktop-2000-01-01.log')
+    );
+}
+
+// ---- menu
+{
+    const h: MenuHandlers = {
+        openSettings() {},
+        openAbout() {},
+        checkForUpdates() {},
+        openLogs() {},
+        openReleases() {},
+        contents() {},
+        zoom() {},
+        pasteAsText() {},
+    };
+    const flat = (t: any[]): any[] => t.flatMap((i) => [i, ...(Array.isArray(i.submenu) ? flat(i.submenu) : [])]);
+    const win = buildMenuTemplate('win32', 'React Portal Forge', h);
+    const mac = buildMenuTemplate('darwin', 'React Portal Forge', h);
+    ok(
+        'menu (windows): File, Edit, View, Window, Help',
+        win.map((i) => i.label || i.role).join() === 'File,Edit,View,windowMenu,help'
+    );
+    ok('menu (macOS): the app menu first', mac[0]!.label === 'React Portal Forge');
+    ok(
+        'menu: no item closes the window with Ctrl/Cmd+W',
+        !flat(win).some((i) => /W$/.test(i.accelerator || '')) && !flat(mac).some((i) => i.role === 'close')
+    );
+    ok(
+        'menu (windows): Exit quits',
+        flat(win).some((i) => i.role === 'quit' && i.label === 'Exit')
+    );
+    ok(
+        'menu: Settings on Ctrl/Cmd+,',
+        flat(win).filter((i) => i.accelerator === 'CmdOrCtrl+,').length === 1 &&
+            flat(mac).filter((i) => i.accelerator === 'CmdOrCtrl+,').length === 1
+    );
+    ok(
+        'menu: Check for Updates in Help',
+        flat(win.at(-1)!.submenu as any[]).some((i) => i.label === 'Check for Updates...')
+    );
+    ok(
+        'zoom: steps and limits',
+        nextZoomLevel(0, 'in') === 0.5 &&
+            nextZoomLevel(3, 'in') === 3 &&
+            nextZoomLevel(-3, 'out') === -3 &&
+            nextZoomLevel(2, 'reset') === 0
+    );
+}
+
+// ---- layout
+{
+    const base = {
+        arch: 'x64',
+        resourcesPath: 'R',
+        appPath: 'R/app.asar',
+        devDir: '/repo/packages/forge-desktop/dist-electron',
+    };
+    const w = resolveLayout({
+        ...base,
+        packaged: true,
+        platform: 'win32',
+        resourcesPath: 'C:\\App\\resources',
+        appPath: 'C:\\App\\resources\\app.asar',
+    });
+    ok(
+        'layout (windows): rpf in the sidecar archive',
+        w.entry === join('C:\\App\\resources', 'rpf.asar', 'dist', 'cli.mjs')
+    );
+    ok(
+        'layout (windows): esbuild from the unpacked folder',
+        w.esbuildBinary ===
+            join('C:\\App\\resources', 'rpf.asar.unpacked', 'node_modules', '@esbuild', 'win32-x64', 'esbuild.exe')
+    );
+    const m = resolveLayout({
+        ...base,
+        packaged: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        resourcesPath: '/A.app/Contents/Resources',
+        appPath: '/A.app/Contents/Resources/app.asar',
+    });
+    ok(
+        'layout (macOS): rpf inside app.asar',
+        m.entry === join('/A.app/Contents/Resources/app.asar', 'rpf', 'dist', 'cli.mjs')
+    );
+    ok(
+        'layout (macOS): esbuild unpacked from app.asar',
+        m.esbuildBinary ===
+            join(
+                '/A.app/Contents/Resources/app.asar.unpacked',
+                'node_modules',
+                '@esbuild',
+                'darwin-arm64',
+                'bin',
+                'esbuild'
+            )
+    );
+    const d = resolveLayout({ ...base, packaged: false, platform: 'win32' });
+    ok(
+        'layout (dev): the repo build, esbuild finds itself',
+        d.entry.endsWith(join('rpforge', 'dist', 'cli.mjs')) && !d.esbuildBinary
+    );
+    ok('unpackedPath: only the .asar segment', unpackedPath('/x.asarfoo/a.asar/b') === '/x.asarfoo/a.asar.unpacked/b');
+    ok(
+        'esbuild names',
+        esbuildBinaryIn('n', 'linux', 'arm64') === join('n', '@esbuild', 'linux-arm64', 'bin', 'esbuild')
+    );
+}
+
+// ---- electron-builder config
+{
+    const win = createBuildConfig('win', 'nsis', '0.1.0', false, 'x64') as any;
+    ok('config: app id and product', win.appId === 'com.turboforge.rpf' && win.productName === 'React Portal Forge');
+    ok(
+        "config: the SDK's bundled Claude Code is excluded",
+        FILE_EXCLUSIONS.some((g) => g.includes('claude-agent-sdk-*')) &&
+            win.files.includes('!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*')
+    );
+    ok(
+        'config (windows): NSIS per-user, differential, our include',
+        win.nsis.oneClick &&
+            !win.nsis.perMachine &&
+            win.nsis.differentialPackage &&
+            win.nsis.include === 'resources/installer.nsh'
+    );
+    ok('config (windows): rpf sidecar as an extra resource', win.extraResources[0].filter.includes('rpf.asar'));
+    ok(
+        'config (windows): natives signed too, no rebuild',
+        win.win.signExts.includes('.node') && win.npmRebuild === false
+    );
+    ok('config (windows): unsigned has no signing options', !win.win.azureSignOptions);
+    ok(
+        'config: inspect arguments fused off, runAsNode left on',
+        win.electronFuses.enableNodeCliInspectArguments === false && !('runAsNode' in win.electronFuses)
+    );
+    ok('config: the deep-link scheme', win.protocols[0].schemes[0] === 'rpforge');
+    ok(
+        'config: update feed is the public releases repo',
+        win.publish[0].repo === 'react-portal-forge' && win.publish[0].provider === 'github'
+    );
+    const mac = createBuildConfig('mac', 'dmg', '0.1.0', false, 'arm64') as any;
+    ok('config (macOS): DMG + zip (zip feeds updates)', mac.mac.target.join() === 'dmg,zip' && !!mac.dmg);
+    ok('config (macOS): merged layout, smart unpack on', !mac.extraResources && !mac.asar);
+    ok(
+        "config (macOS): the other arch's prebuilds out",
+        mac.files.some((f: string) => f.includes('darwin-x64'))
+    );
+    ok('config (macOS): unsigned resets the ad hoc signature', mac.electronFuses.resetAdHocDarwinSignature === true);
+    const lin = createBuildConfig('linux', 'AppImage', '0.1.0', false, 'x64') as any;
+    ok(
+        'config (linux): AppImage + deb, version-less AppImage',
+        lin.linux.target.join() === 'AppImage,deb' && !lin.appImage.artifactName.includes('version')
+    );
+    const signedWin = createBuildConfig('win', 'nsis', '0.1.0', true, 'x64') as any;
+    ok('config (windows, signed): Azure Artifact Signing', !!signedWin.win.azureSignOptions);
+}
+
+// ---- pages
+ok('pages: HTML escaped', esc('<a href="x">&') === '&#60;a href=&#34;x&#34;&#62;&#38;');
+ok(
+    'pages: crash page carries its buttons',
+    decodeURIComponent(errorPage('r', 'o')).includes('forgeDesktop.openLogs()')
+);
+
+ok(
+    'title: the tab prefix becomes the app name',
+    windowTitle('rpf forge · link-proj') === 'React Portal Forge · link-proj'
+);
+ok(
+    'title: a bare page title',
+    windowTitle('rpf forge') === 'React Portal Forge' && windowTitle('Forge') === 'React Portal Forge'
+);
+
+{
+    const w = getWindowTitleBarOptions(true, 'win32') as any;
+    ok(
+        'chrome (windows): hidden title bar, transparent 40 px overlay, light symbols on dark',
+        w.titleBarStyle === 'hidden' &&
+            w.titleBarOverlay.color === '#01000000' &&
+            w.titleBarOverlay.height === 40 &&
+            w.titleBarOverlay.symbolColor === '#f8fafc'
+    );
+    ok(
+        'chrome (light): dark symbols',
+        (getWindowTitleBarOptions(false, 'linux') as any).titleBarOverlay.symbolColor === '#1f2937'
+    );
+    const m = getWindowTitleBarOptions(false, 'darwin') as any;
+    ok(
+        'chrome (macOS): hiddenInset, traffic lights centered in the 52 px bar',
+        m.titleBarStyle === 'hiddenInset' &&
+            m.trafficLightPosition.x === 16 &&
+            m.trafficLightPosition.y === 19 &&
+            !m.titleBarOverlay
+    );
+    ok('chrome (macOS): buttons follow the zoom', macosWindowButtonPosition(1.2).y === Math.round((52 * 1.2) / 2 - 7));
+    ok(
+        'chrome: background black / white',
+        getInitialWindowBackgroundColor(true) === '#000000' && getInitialWindowBackgroundColor(false) === '#ffffff'
+    );
+    ok(
+        'chrome: themes from the page checked',
+        isDesktopTheme('system') && !isDesktopTheme('blue') && !isDesktopTheme(1)
+    );
+}
+
+rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
+console.log(failures ? `\n${failures} failed` : '\nall passed');
+process.exit(failures ? 1 : 0);
