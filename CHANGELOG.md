@@ -3,7 +3,10 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## Unreleased
+## 1.0.0 (2026-11-30)
+
+- First release as its own repository, split out of the React Portal tooling with its history. Earlier changes are in
+  the history of this repository and in [rpf's changelog](https://github.com/Quixomatic/rpf-cli/blob/main/CHANGELOG.md).
 
 - Release CI (D4): the release workflow signs the Windows build with Azure Artifact Signing (publisher "James Freund"),
   logging in to Azure with GitHub OIDC through the `release` environment (main and `v*.*.*` tags only; no stored Azure
@@ -21,8 +24,3 @@ every release round gives all of them the same version.
   `latest-mac.yml` lists the zip that macOS updates install from.
 - macOS signing and notarization run once the Apple secrets exist. Until then the macOS build is made but left off the
   release, since an unsigned Mac app can't install updates.
-
-## 1.0.0 (unreleased)
-
-- First release as its own repository, split out of the React Portal tooling with its history. Earlier changes are in
-  the history of this repository and in [rpf's changelog](https://github.com/Quixomatic/rpf-cli/blob/main/CHANGELOG.md).
