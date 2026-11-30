@@ -1,0 +1,2 @@
+# Built main process and preload (bun run build)
+dist-electron/

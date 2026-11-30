@@ -1,0 +1,288 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import type { Readable, Writable } from 'node:stream';
+
+/**
+ * The Forge server as a child of the app (.plans/forge-desktop.md §4.2, after the reference app's
+ * DesktopBackendConfiguration + DesktopBackendManager): the app's own binary run as Node (ELECTRON_RUN_AS_NODE=1)
+ * on rpf's `cli.mjs forge --bootstrap-fd 3`.
+ *
+ * - fd 3 (app → server): one JSON line of settings, then held open. Closing it is the ordered stop: the server closes
+ *   dev servers, `rpf mcp` children, Claude sessions and Chrome, releases the one-Forge lock and exits. A signal would
+ *   be a hard kill on Windows, so the signal only comes after a grace period.
+ * - fd 4 (server → app): newline-delimited JSON (ready, focus, conflict); see rpforge/src/commands/forge-host.ts.
+ * - Readiness is the server's own `ready` message (sent after it listens), as the reference app does with its control
+ *   fd, with a timeout.
+ * - A crash restarts it with exponential backoff (0.5 s doubling to 10 s); too many crashes in a short window stop
+ *   the retries and report `failed` so the window can show an error page with the log.
+ * - A `conflict` (another Forge holds the lock) is not a crash: no restart, the app shows its hand-off dialog.
+ *
+ * This module is Electron-free so tests drive it with plain Node children.
+ */
+
+/** The settings line on fd 3 (rpforge's DesktopBootstrap). */
+export interface BootstrapSettings {
+    version: 1;
+    host: 'desktop';
+    controlFd: 4;
+    open?: string;
+    port?: number;
+    appVersion?: string;
+}
+
+/** The server's `ready` message. */
+export interface ReadyInfo {
+    url: string;
+    port: number;
+    pid: number;
+    path: string;
+    run: string;
+    csrf: string;
+}
+
+/** The holder record of a `conflict` message (forge-core's ForgeLock). */
+export interface ConflictHolder {
+    pid: number;
+    kind: 'browser' | 'desktop';
+    version: string;
+    port?: number;
+    startedAt: string;
+}
+
+/** How the backend is launched and supervised. */
+export interface BackendOptions {
+    /** The executable (the app binary: process.execPath). */
+    executable: string;
+    /** Arguments before the server's own (rpf's cli.mjs path, then `forge --bootstrap-fd 3` are added). */
+    entry: string;
+    /** Extra environment (merged over the app's). */
+    env?: Record<string, string | undefined>;
+    cwd?: string;
+    /** The settings sent on fd 3 (version/host/controlFd are filled in). */
+    bootstrap?: Omit<BootstrapSettings, 'version' | 'host' | 'controlFd'>;
+    /** Wait this long for `ready` before the start counts as failed. */
+    readyTimeoutMs?: number;
+    /** After closing fd 3, wait this long for the exit before killing. */
+    stopGraceMs?: number;
+    /** Restart backoff: first delay and cap. */
+    restartBaseMs?: number;
+    restartMaxMs?: number;
+    /** Give up after this many crashes within crashWindowMs (the counter resets after a ready run lasts that long). */
+    maxCrashes?: number;
+    crashWindowMs?: number;
+    /** Every output line of the server (stdout and stderr), for the log file. */
+    onOutput?: (line: string, stream: 'stdout' | 'stderr') => void;
+}
+
+/** The supervisor's states. */
+export type BackendStatus = 'idle' | 'starting' | 'ready' | 'restarting' | 'conflict' | 'failed' | 'stopped';
+
+/**
+ * Events: `ready` (ReadyInfo), `focus` (path), `conflict` (ConflictHolder), `exit` ({code, signal, expected}),
+ * `restart` ({attempt, delayMs}), `failed` ({reason, output}), `status` (BackendStatus).
+ */
+export class BackendManager extends EventEmitter {
+    status: BackendStatus = 'idle';
+    /** The last ready run's info (null until ready, and after it exits). */
+    info: ReadyInfo | null = null;
+    private child: ChildProcess | null = null;
+    private wanted = false;
+    private crashes: number[] = [];
+    private attempt = 0;
+    private restartTimer: NodeJS.Timeout | null = null;
+    private readyTimer: NodeJS.Timeout | null = null;
+    /** The last lines of output, for the error page's "Copy log". */
+    readonly tail: string[] = [];
+    private readonly o: Required<
+        Pick<
+            BackendOptions,
+            'readyTimeoutMs' | 'stopGraceMs' | 'restartBaseMs' | 'restartMaxMs' | 'maxCrashes' | 'crashWindowMs'
+        >
+    > &
+        BackendOptions;
+
+    /**
+     * @param o launch and supervision settings
+     */
+    constructor(o: BackendOptions) {
+        super();
+        this.o = {
+            readyTimeoutMs: 60_000,
+            stopGraceMs: 7_000,
+            restartBaseMs: 500,
+            restartMaxMs: 10_000,
+            maxCrashes: 5,
+            crashWindowMs: 2 * 60_000,
+            ...o,
+        };
+    }
+
+    /** Starts the server (no-op while one runs). */
+    start(): void {
+        this.wanted = true;
+        if (this.child) return;
+        this.spawnChild();
+    }
+
+    /**
+     * Delay before restart number `attempt` (0-based): the reference app's 0.5 s doubling, capped.
+     * @param attempt how many restarts came before
+     * @returns milliseconds
+     */
+    restartDelay(attempt: number): number {
+        return Math.min(this.o.restartBaseMs * 2 ** attempt, this.o.restartMaxMs);
+    }
+
+    /** Sets and announces the status. */
+    private setStatus(s: BackendStatus): void {
+        this.status = s;
+        this.emit('status', s);
+    }
+
+    /** Spawns one server run and wires its pipes. */
+    private spawnChild(): void {
+        this.setStatus(this.attempt ? 'restarting' : 'starting');
+        const env: Record<string, string> = {};
+        for (const [k, v] of Object.entries({ ...process.env, ...this.o.env })) if (typeof v === 'string') env[k] = v;
+        // The app's binary is Node for this child (and for the `rpf mcp` children it starts with process.execPath).
+        env.ELECTRON_RUN_AS_NODE = '1';
+        const child = spawn(this.o.executable, [this.o.entry, 'forge', '--bootstrap-fd', '3'], {
+            cwd: this.o.cwd,
+            env,
+            stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        this.child = child;
+        const bootstrap: BootstrapSettings = { ...this.o.bootstrap, version: 1, host: 'desktop', controlFd: 4 };
+        const fd3 = child.stdio[3] as Writable;
+        // EPIPE when the child died before reading: the exit handler deals with it.
+        fd3.on('error', () => {});
+        fd3.write(JSON.stringify(bootstrap) + '\n');
+        this.lines(child.stdout!, (l) => this.output(l, 'stdout'));
+        this.lines(child.stderr!, (l) => this.output(l, 'stderr'));
+        this.lines(child.stdio[4] as Readable, (l) => this.control(l));
+        this.readyTimer = setTimeout(() => {
+            this.output(
+                `Forge's server didn't report ready within ${this.o.readyTimeoutMs} ms; restarting it.`,
+                'stderr'
+            );
+            child.kill();
+        }, this.o.readyTimeoutMs);
+        child.once('error', (e) => this.output(`Couldn't start Forge's server: ${e.message}`, 'stderr'));
+        child.once('exit', (code, signal) => this.exited(child, code, signal));
+    }
+
+    /**
+     * Splits a stream into lines.
+     * @param stream the readable
+     * @param fn called per line
+     */
+    private lines(stream: Readable, fn: (line: string) => void): void {
+        let buf = '';
+        stream.setEncoding('utf8');
+        stream.on('data', (d: string) => {
+            buf += d;
+            let nl: number;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, nl).replace(/\r$/, '');
+                buf = buf.slice(nl + 1);
+                if (line) fn(line);
+            }
+        });
+        stream.on('error', () => {});
+    }
+
+    /** One output line: kept in the tail and passed to the log. */
+    private output(line: string, stream: 'stdout' | 'stderr'): void {
+        this.tail.push(line);
+        if (this.tail.length > 200) this.tail.shift();
+        this.o.onOutput?.(line, stream);
+    }
+
+    /** One control message from the server. */
+    private control(line: string): void {
+        let m: any;
+        try {
+            m = JSON.parse(line);
+        } catch {
+            return;
+        }
+        if (m?.type === 'ready') {
+            if (this.readyTimer) clearTimeout(this.readyTimer);
+            this.readyTimer = null;
+            this.info = { url: m.url, port: m.port, pid: m.pid, path: m.path, run: m.run, csrf: m.csrf };
+            // As the reference app: a run that got ready starts the backoff over.
+            this.attempt = 0;
+            this.setStatus('ready');
+            this.emit('ready', this.info);
+        } else if (m?.type === 'focus' && typeof m.path === 'string') this.emit('focus', m.path);
+        else if (m?.type === 'conflict' && m.holder) {
+            // Not a crash: the app decides (hand-off dialog). No restart until start() is called again.
+            this.wanted = false;
+            this.setStatus('conflict');
+            this.emit('conflict', m.holder as ConflictHolder);
+        }
+    }
+
+    /** A run ended: expected (stop, conflict) or a crash to restart from. */
+    private exited(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
+        if (this.child !== child) return;
+        this.child = null;
+        if (this.readyTimer) clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+        this.info = null;
+        const expected = !this.wanted;
+        this.emit('exit', { code, signal, expected });
+        if (expected) {
+            if (this.status !== 'conflict') this.setStatus('stopped');
+            return;
+        }
+        const now = Date.now();
+        // Only crashes inside the window count (a crash a day isn't a crash loop); a ready run already reset the backoff.
+        this.crashes = this.crashes.filter((t) => now - t < this.o.crashWindowMs);
+        this.crashes.push(now);
+        if (this.crashes.length > this.o.maxCrashes) {
+            this.wanted = false;
+            this.setStatus('failed');
+            this.emit('failed', {
+                reason: `Forge's server stopped ${this.crashes.length} times in ${Math.round(this.o.crashWindowMs / 1000)} s (last exit: ${signal ?? code}).`,
+                output: this.tail.join('\n'),
+            });
+            return;
+        }
+        const delayMs = this.restartDelay(this.attempt);
+        this.attempt++;
+        this.setStatus('restarting');
+        this.emit('restart', { attempt: this.attempt, delayMs, code, signal });
+        this.restartTimer = setTimeout(() => {
+            this.restartTimer = null;
+            if (this.wanted && !this.child) this.spawnChild();
+        }, delayMs);
+    }
+
+    /**
+     * The ordered stop: closes fd 3 (the server shuts down cleanly and releases the lock), waits up to the grace
+     * period, then kills.
+     * @returns once the child is gone
+     */
+    async stop(): Promise<void> {
+        this.wanted = false;
+        if (this.restartTimer) clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+        const child = this.child;
+        if (!child) {
+            if (this.status !== 'conflict' && this.status !== 'failed') this.setStatus('stopped');
+            return;
+        }
+        const gone = new Promise<void>((r) => child.once('exit', () => r()));
+        (child.stdio[3] as Writable).end();
+        const timer = setTimeout(() => child.kill(), this.o.stopGraceMs);
+        await gone;
+        clearTimeout(timer);
+    }
+
+    /** The running child's pid (tests and logs). */
+    get pid(): number | undefined {
+        return this.child?.pid;
+    }
+}
