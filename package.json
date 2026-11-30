@@ -1,11 +1,26 @@
 {
-    "name": "@quixomatic/forge-desktop",
+    "name": "@quixomatic/rpf-desktop",
     "version": "0.1.0",
     "private": true,
-    "description": "The Forge desktop app (Electron): runs rpf's Forge server as a child of the app binary (ELECTRON_RUN_AS_NODE) and shows it in a window, the way T3 Code's desktop app does (.plans/forge-desktop.md). Proprietary; never published to npm.",
-    "license": "UNLICENSED",
+    "description": "React Portal Forge, the desktop app (Electron): runs rpf's Forge server as a child of the app binary and shows it in a window. Released as installers on this repository's GitHub releases; never published to npm.",
+    "license": "MIT",
+    "author": "TurboForge LLC",
+    "homepage": "https://github.com/Quixomatic/rpf-desktop#readme",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/Quixomatic/rpf-desktop.git"
+    },
+    "bugs": {
+        "url": "https://github.com/Quixomatic/rpf-desktop/issues"
+    },
     "type": "module",
+    "engines": {
+        "node": ">=24"
+    },
     "main": "dist-electron/main.cjs",
+    "imports": {
+        "#src/*": "./src/*"
+    },
     "scripts": {
         "build": "bun run scripts/build.ts",
         "dev": "bun run scripts/build.ts && bun run scripts/start.ts",
@@ -20,6 +35,9 @@
         "electron-updater": "6.8.9"
     },
     "devDependencies": {
+        "@quixomatic/rpf": "workspace:*",
+        "@quixomatic/rpf-core": "workspace:*",
+        "@quixomatic/rpf-forge": "workspace:*",
         "@electron/asar": "4.3.4",
         "@types/bun": "1.3.4",
         "@types/node": "24.10.1",

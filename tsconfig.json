@@ -9,12 +9,24 @@
         "strict": true,
         "skipLibCheck": true,
         "noUnusedLocals": true,
-        "lib": ["ES2023", "DOM"],
-        "types": ["bun", "node"],
+        "lib": [
+            "ES2023",
+            "DOM"
+        ],
+        "types": [
+            "bun",
+            "node"
+        ],
         "paths": {
-            "@quixomatic/forge-core": ["../forge-core/src/index.ts"],
-            "@quixomatic/forge-core/*": ["../forge-core/src/*"]
-        }
+            "#src/*": [
+                "./src/*"
+            ]
+        },
+        "baseUrl": "."
     },
-    "include": ["src", "scripts", "test"]
+    "include": [
+        "src",
+        "scripts",
+        "test"
+    ]
 }
