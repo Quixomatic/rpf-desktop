@@ -646,7 +646,20 @@ async function main(): Promise<void> {
         process.platform === 'win32' ? 'electron-builder.exe' : 'electron-builder'
     );
     const builderCmd = existsSync(builder) ? builder : join(ROOT, 'node_modules', '.bin', 'electron-builder');
-    run(builderCmd, ['--projectDir', app, `--${platform}`, target, `--${arch}`, '--publish', 'never'], ROOT, env);
+    // Targets named on the command line replace the config's list, so name the companions too: the macOS zip feeds
+    // updates (Squirrel.Mac installs from it), the deb goes with the AppImage.
+    const cliTargets =
+        platform === 'mac' && target === 'dmg'
+            ? ['dmg', 'zip']
+            : platform === 'linux' && target === 'AppImage'
+              ? ['AppImage', 'deb']
+              : [target];
+    run(
+        builderCmd,
+        ['--projectDir', app, `--${platform}`, ...cliTargets, `--${arch}`, '--publish', 'never'],
+        ROOT,
+        env
+    );
 
     const dist = join(app, 'dist');
     const unpackedDir = readdirSync(dist)
