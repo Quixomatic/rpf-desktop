@@ -17,6 +17,8 @@ every release round gives all of them the same version.
   and checks every manifest's sizes and sha512 hashes against the released (signed) files.
 - The macOS build no longer fails on its icon: electron-builder's tool cache under `stage/` is marked CommonJS (the
   package is an ES module, so Node loaded the downloaded icon tool as one).
+- The macOS build makes the zip again (`--mac dmg` on the command line replaced the config's dmg + zip list), so
+  `latest-mac.yml` lists the zip that macOS updates install from.
 - macOS signing and notarization run once the Apple secrets exist. Until then the macOS build is made but left off the
   release, since an unsigned Mac app can't install updates.
 
