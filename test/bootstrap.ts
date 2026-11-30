@@ -32,9 +32,9 @@ function next<T = any>(m: BackendManager, ev: string, ms = 30_000): Promise<T | 
 }
 
 const ELECTRON = createRequire(import.meta.url)('electron') as string;
-const CLI = resolve(import.meta.dir, '..', '..', 'rpforge', 'dist', 'cli.mjs');
+const CLI = resolve(import.meta.dir, '..', '..', 'rpf-cli', 'dist', 'cli.mjs');
 if (!existsSync(CLI)) {
-    console.log(`SKIP  rpf isn't built (${CLI}); run bun run build in packages/rpforge`);
+    console.log(`SKIP  rpf isn't built (${CLI}); run pnpm run build in rpf-cli`);
     process.exit(0);
 }
 const NODE = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['node'], { encoding: 'utf8' })

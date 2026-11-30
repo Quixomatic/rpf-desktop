@@ -324,7 +324,7 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
     const d = resolveLayout({ ...base, packaged: false, platform: 'win32' });
     ok(
         'layout (dev): the repo build, esbuild finds itself',
-        d.entry.endsWith(join('rpforge', 'dist', 'cli.mjs')) && !d.esbuildBinary
+        d.entry.endsWith(join('rpf-cli', 'dist', 'cli.mjs')) && !d.esbuildBinary
     );
     ok('unpackedPath: only the .asar segment', unpackedPath('/x.asarfoo/a.asar/b') === '/x.asarfoo/a.asar.unpacked/b');
     ok(

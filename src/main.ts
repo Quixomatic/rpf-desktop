@@ -653,7 +653,7 @@ async function boot(): Promise<void> {
     win = createWindow();
     if (!existsSync(layout.entry)) {
         lastFailure = `rpf's CLI is missing: ${layout.entry}`;
-        void win.loadURL(errorPage(lastFailure, 'Build it: bun run build in packages/rpforge.'));
+        void win.loadURL(errorPage(lastFailure, 'Build it: pnpm run build in rpf-cli.'));
         return;
     }
     // A GUI launch doesn't get the terminal's PATH: ask the user's shell once (shell-env.ts), within a few seconds.

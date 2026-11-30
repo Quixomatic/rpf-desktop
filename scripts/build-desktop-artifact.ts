@@ -47,7 +47,17 @@ import { parseArgs } from 'node:util';
 import { APP_IDENTITY, WINDOWS_PUBLISHER_NAMES } from '#src/config.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const RPF = resolve(ROOT, '..', 'rpforge');
+/**
+ * The folder of a workspace-linked (or installed) package.
+ * @param name the package name
+ * @returns its folder
+ */
+function pkgDir(name: string): string {
+    return dirname(fileURLToPath(import.meta.resolve(`${name}/package.json`)));
+}
+/** The rpf CLI and the Forge add-on the app runs (workspace siblings: rpf-cli, rpf-forge). */
+const RPF = pkgDir('@quixomatic/rpf');
+const FORGE = pkgDir('@quixomatic/rpf-forge');
 
 export type Platform = 'win' | 'mac' | 'linux';
 export type Arch = 'x64' | 'arm64';
@@ -305,12 +315,36 @@ function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = 
  */
 function copyRpfPackage(to: string): void {
     mkdirSync(to, { recursive: true });
-    for (const name of ['dist', 'skills', 'examples', 'assets', 'package.json', 'bun.lock', 'LICENSE', 'README.md'])
+    for (const name of ['dist', 'skills', 'examples', 'assets', 'package.json', 'LICENSE', 'README.md'])
         if (existsSync(join(RPF, name)))
             cpSync(join(RPF, name), join(to, name), {
                 recursive: true,
                 filter: (src) => !src.endsWith('.map') && !src.endsWith(`${sep}update-helper.mjs`),
             });
+    // What gets installed: rpf's runtime dependencies plus the Forge add-on's (its native PTY, the Agent SDK). The
+    // workspace's devDependencies (workspace:* links) are build-time only.
+    const pkg = JSON.parse(readFileSync(join(to, 'package.json'), 'utf8'));
+    pkg.dependencies = { ...pkg.dependencies, ...forgeDependencies() };
+    delete pkg.devDependencies;
+    writeFileSync(join(to, 'package.json'), JSON.stringify(pkg, null, 4) + '\n');
+}
+
+/** The Forge add-on's runtime dependencies. */
+function forgeDependencies(): Record<string, string> {
+    return JSON.parse(readFileSync(join(FORGE, 'package.json'), 'utf8')).dependencies || {};
+}
+
+/**
+ * Puts the Forge add-on (its published files) where rpf finds it: node_modules/@quixomatic/rpf-forge beside rpf's
+ * dependencies, so `rpf forge` resolves it the way a global install does.
+ * @param nodeModules the node_modules folder rpf resolves from
+ */
+function copyForgePackage(nodeModules: string): void {
+    const to = join(nodeModules, '@quixomatic', 'rpf-forge');
+    mkdirSync(to, { recursive: true });
+    for (const name of ['dist', 'package.json', 'LICENSE', 'README.md'])
+        if (existsSync(join(FORGE, name)))
+            cpSync(join(FORGE, name), join(to, name), { recursive: true, filter: (src) => !src.endsWith('.map') });
 }
 
 /**
@@ -459,12 +493,13 @@ async function main(): Promise<void> {
         );
 
     if (!values['skip-build']) {
+        run('bun', ['run', 'build'], FORGE);
         run('bun', ['run', 'build'], RPF);
         run('bun', ['run', 'build'], ROOT);
     }
     for (const p of [
         join(RPF, 'dist', 'cli.mjs'),
-        join(RPF, 'assets', 'forge-app', 'server.mjs'),
+        join(FORGE, 'dist', 'server.mjs'),
         join(ROOT, 'dist-electron', 'main.cjs'),
     ])
         if (!existsSync(p)) throw new Error(`Missing build output: ${p} (run without --skip-build)`);
@@ -491,16 +526,16 @@ async function main(): Promise<void> {
     if (layout === 'sidecar') {
         const sidecar = join(stageRoot, 'rpf');
         copyRpfPackage(sidecar);
-        installProduction(sidecar, platform, arch, true);
+        installProduction(sidecar, platform, arch, false);
+        copyForgePackage(join(sidecar, 'node_modules'));
         await packSidecar(sidecar, join(app, 'prod-resources', 'rpf', RPF_SIDECAR));
         console.log(
             `[desktop-artifact] Packed ${RPF_SIDECAR} (${mb(statSync(join(app, 'prod-resources', 'rpf', RPF_SIDECAR)).size)})`
         );
     } else {
         copyRpfPackage(join(app, 'rpf'));
-        // The app's package.json is the one installed from; rpf's lockfile doesn't apply to it.
-        rmSync(join(app, 'rpf', 'bun.lock'), { force: true });
-        dependencies = { ...rpfPkg.dependencies };
+        // The app's package.json is the one installed from: rpf's dependencies plus the Forge add-on's.
+        dependencies = { ...rpfPkg.dependencies, ...forgeDependencies() };
     }
 
     const stagePkg = {
@@ -519,7 +554,10 @@ async function main(): Promise<void> {
         devDependencies: { electron: desktopPkg.devDependencies.electron },
     };
     writeFileSync(join(app, 'package.json'), JSON.stringify(stagePkg, null, 4) + '\n');
-    if (layout === 'merged') installProduction(app, platform, arch, false);
+    if (layout === 'merged') {
+        installProduction(app, platform, arch, false);
+        copyForgePackage(join(app, 'node_modules'));
+    }
 
     // electron-builder reads empty signing variables as "on"; unsigned builds must not discover a certificate.
     const env: NodeJS.ProcessEnv = {

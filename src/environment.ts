@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
  *   loose files);
  * - macOS and Linux: inside app.asar at `rpf/`, its packages merged into the app's node_modules, natives unpacked to
  *   app.asar.unpacked by electron-builder;
- * - unpackaged (dev): the repo's packages/rpforge build.
+ * - unpackaged (dev): the rpf-cli build next to this repo in the TurboForge workspace.
  */
 export interface DesktopLayout {
     /** The rpf package root (holds dist/, skills/, assets/). */
@@ -74,7 +74,8 @@ export function resolveLayout(i: LayoutInput): DesktopLayout {
         return { rpfRoot, entry, nodeModules: join(rpfRoot, 'node_modules') };
     }
     if (!i.packaged) {
-        const rpfRoot = resolve(i.devDir, '..', '..', 'rpforge');
+        // devDir is dist-electron/: the workspace sibling rpf-cli (it finds rpf-forge through the workspace links).
+        const rpfRoot = resolve(i.devDir, '..', '..', 'rpf-cli');
         return { rpfRoot, entry: join(rpfRoot, 'dist', 'cli.mjs'), nodeModules: join(rpfRoot, 'node_modules') };
     }
     const sidecar = i.platform === 'win32';

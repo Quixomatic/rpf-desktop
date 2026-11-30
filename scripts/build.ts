@@ -7,11 +7,10 @@
  */
 import { build } from 'esbuild';
 import { rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CORE = resolve(ROOT, '..', 'forge-core', 'src');
 
 rmSync(join(ROOT, 'dist-electron'), { recursive: true, force: true });
 const common = {
@@ -22,8 +21,6 @@ const common = {
     external: ['electron'],
     sourcemap: true,
     logLevel: 'info' as const,
-    // rpf's sources import forge-core by package name (a workspace alias, not an installed package).
-    alias: { '@quixomatic/rpf-core': CORE },
 };
 await build({
     ...common,
