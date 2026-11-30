@@ -42,10 +42,16 @@
 !macroend
 
 ; The app registers rpforge:// for the current user on start (app.setAsDefaultProtocolClient writes
-; HKCU\Software\Classes\rpforge). A real uninstall removes it, so the scheme doesn't point at a deleted exe; an update
-; also runs the old uninstaller, and then the key stays. A later install registers it again on first start.
+; HKCU\Software\Classes\rpforge, command `"<exe>" "%1"`). A real uninstall removes it, so the scheme doesn't point at
+; a deleted exe; an update also runs the old uninstaller, and then the key stays. A later install registers it again
+; on first start. Only this install's registration is removed: another copy of the app (the main install while a
+; test copy is uninstalled, or the other way round) may own the scheme, and its links must keep working.
+; (NSIS string comparison ignores case, as Windows paths do.)
 !macro customUnInstall
   ${IfNot} ${isUpdated}
-    DeleteRegKey HKCU "Software\Classes\rpforge"
+    ReadRegStr $0 HKCU "Software\Classes\rpforge\shell\open\command" ""
+    ${If} $0 == '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" "%1"'
+      DeleteRegKey HKCU "Software\Classes\rpforge"
+    ${EndIf}
   ${EndIf}
 !macroend
