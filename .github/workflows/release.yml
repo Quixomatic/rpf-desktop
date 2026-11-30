@@ -68,7 +68,6 @@ jobs:
 
           patchedDependencies:
             app-builder-lib@26.16.1: rpf-desktop/patches/app-builder-lib@26.16.1.patch
-            electron-updater@6.8.9: rpf-desktop/patches/electron-updater@6.8.9.patch
           YAML
           echo '{ "name": "ci-workspace", "private": true }' > package.json
       - uses: pnpm/action-setup@v4
