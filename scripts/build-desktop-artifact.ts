@@ -216,7 +216,7 @@ export function createBuildConfig(
             };
     }
     if (platform === 'linux') {
-        // Pin the static AppImage runtime so hosts with only FUSE 3 don't need libfuse2.
+        // The static AppImage runtime (pinned): the default one links libfuse2, which FUSE-3-only distros lack.
         config.toolsets = { appimage: '1.0.3' };
         config.linux = {
             target: target === 'AppImage' ? ['AppImage', 'deb'] : [target],
@@ -227,8 +227,10 @@ export function createBuildConfig(
             maintainer: `${APP_IDENTITY.author} <support@turboforge.dev>`,
             desktop: { entry: { StartupWMClass: identity.productName } },
         };
-        // electron-updater replaces an AppImage in place only when its name has no version.
+        // A version in the AppImage file name stops electron-updater from swapping the file in place, so it has none.
         config.appImage = { artifactName: `${ARTIFACT_STEM}-\${arch}.\${ext}` };
+        // Electron's runtime libraries. Newer Debian/Ubuntu renamed several for 64-bit time_t (the t64 names); the
+        // old names stay as alternatives for older releases.
         config.deb = {
             depends: [
                 'libasound2t64 | libasound2',

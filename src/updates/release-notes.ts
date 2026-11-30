@@ -1,278 +1,181 @@
-import type { DesktopUpdateChannel, DesktopUpdateReleaseNote } from './update-machine.ts';
+import type { ReleaseNoteGroup } from './update-machine.ts';
 
 /**
- * The offered release's notes as the page shows them (after the reference app's updates/releaseNotes.ts): GitHub's
- * release body (HTML from the atom feed, or Markdown) reduced to a few plain items per release.
+ * Release notes for the update offer. electron-updater hands over a GitHub release body: HTML from the releases Atom
+ * feed, or Markdown, and with fullChangelog a list of them. The page shows a few short plain lines per release, so this
+ * flattens the markup, drops GitHub's generated boilerplate (headings, "Full Changelog" and compare links, the "New
+ * Contributors" section) and caps everything.
  */
 
-/** One release's notes as electron-updater reports them (fullChangelog gives a list). */
-interface ElectronReleaseNoteInfo {
-    readonly version: string;
-    readonly note: string | null | undefined;
+/** Releases shown at most; the rest are counted. */
+const GROUP_LIMIT = 6;
+/** Items kept per release (the newest ones). */
+const ITEM_LIMIT = 8;
+/** Characters per item, ellipsis included. */
+const ITEM_LENGTH_LIMIT = 220;
+
+/** The few named entities GitHub's feed uses; numeric ones are decoded generically. */
+const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+/** Block-level HTML that ends a line. */
+const BLOCK_END = /<\/(?:p|div|li|ul|ol|blockquote|h[1-6])\s*>/gi;
+
+/**
+ * Decodes `&name;`, `&#123;` and `&#x7b;`. Anything unknown or out of range stays as written.
+ * @param text the text
+ */
+function decodeEntities(text: string): string {
+    return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (whole, body: string) => {
+        if (body[0] !== '#') return NAMED_ENTITIES[body] ?? whole;
+        const hex = body[1] === 'x' || body[1] === 'X';
+        const code = parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+        return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    });
 }
 
 /**
- * Whether a value is one release's notes.
- * @param value anything
+ * One release body as plain lines: list items become `- ` lines, headings stay `#` lines (so they can be skipped),
+ * emphasis, tags and link targets go.
+ * @param body HTML or Markdown
  */
-function isElectronReleaseNoteInfo(value: unknown): value is ElectronReleaseNoteInfo {
-    if (typeof value !== 'object' || value === null) return false;
-    const candidate = value as { readonly version?: unknown; readonly note?: unknown };
-    return (
-        typeof candidate.version === 'string' &&
-        (typeof candidate.note === 'string' || candidate.note === null || candidate.note === undefined)
-    );
-}
-
-const MAX_RELEASE_NOTE_GROUPS = 6;
-const MAX_RELEASE_NOTE_ITEMS_PER_GROUP = 8;
-const MAX_RELEASE_NOTE_ITEM_LENGTH = 220;
-
-const HTML_ENTITY_REPLACEMENTS: ReadonlyMap<string, string> = new Map([
-    ['amp', '&'],
-    ['apos', "'"],
-    ['gt', '>'],
-    ['lt', '<'],
-    ['nbsp', ' '],
-    ['quot', '"'],
-]);
-
-/**
- * A numeric entity's character (or the entity unchanged when it is out of range).
- * @param codePoint the code point
- * @param entity the entity's text
- */
-function decodeCodePoint(codePoint: number, entity: string): string {
-    if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
-        return `&${entity};`;
-    }
-    return String.fromCodePoint(codePoint);
+function toPlainLines(body: string): string[] {
+    const text = body
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<li(?:\s[^>]*)?>/gi, '\n- ')
+        .replace(/<h([1-6])(?:\s[^>]*)?>/gi, (_m, level: string) => `\n${'#'.repeat(+level)} `)
+        .replace(BLOCK_END, '\n')
+        .replace(/<[^>]+>/g, '')
+        // [label](url) keeps the label.
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1');
+    return decodeEntities(text).split('\n');
 }
 
 /**
- * One entity's text.
- * @param entity the name or number between `&` and `;`
+ * A line ready to show: list marker and numbering gone, whitespace collapsed.
+ * @param line a plain line
  */
-function decodeHtmlEntity(entity: string): string {
-    const named = HTML_ENTITY_REPLACEMENTS.get(entity);
-    if (named) return named;
-    if (entity.startsWith('#x')) {
-        return decodeCodePoint(Number.parseInt(entity.slice(2), 16), entity);
-    }
-    if (entity.startsWith('#')) {
-        return decodeCodePoint(Number.parseInt(entity.slice(1), 10), entity);
-    }
-    return `&${entity};`;
+function cleanItem(line: string): string {
+    return line
+        .trim()
+        .replace(/^(?:[-*]\s+)?(?:\d+[.)]\s+)?/, '')
+        .replace(/\s+/g, ' ');
 }
 
 /**
- * Decodes the HTML entities in a text.
- * @param input the text
+ * The line without Markdown punctuation, lowercased, to recognize GitHub's generated lines.
+ * @param line a cleaned line
  */
-function decodeHtmlEntities(input: string): string {
-    return input.replace(/&([a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);/g, (_, entity: string) => decodeHtmlEntity(entity));
+function comparable(line: string): string {
+    return line
+        .replace(/[*_`#]/g, '')
+        .trim()
+        .toLowerCase();
+}
+
+/** What a line means for the list. */
+type LineKind = 'item' | 'skip' | 'stop';
+
+/**
+ * Sorts a cleaned line: an item, boilerplate to skip, or the start of a section that ends the list.
+ * @param line a cleaned line
+ */
+function classify(line: string): LineKind {
+    const plain = comparable(line);
+    // GitHub's generated notes end with these; nothing after them is a change.
+    if (plain === 'new contributors' || plain === 'full changelog') return 'stop';
+    if (plain === '' || /^#{1,6}\s/.test(line)) return 'skip';
+    if (plain === "what's changed" || plain === 'whats changed') return 'skip';
+    // Compare links in either form; once the link markup is gone, the footer is just "full changelog: a...b".
+    if (plain.startsWith('compare: ') || plain.includes('/compare/')) return 'skip';
+    if (/^full changelog: \S+\.\.\.\S+$/.test(plain)) return 'skip';
+    return 'item';
 }
 
 /**
- * HTML and Markdown links to plain lines (bold kept as `**` when asked).
- * @param input the note
- * @param keepBold keep `**bold**`
- */
-function stripMarkup(input: string, keepBold = false): string {
-    const markdown = decodeHtmlEntities(
-        input
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<li\b[^>]*>/gi, '\n- ')
-            .replace(/<h([1-6])\b[^>]*>/gi, (_, level: string) => `\n${'#'.repeat(Number(level))} `)
-            .replace(/<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>/gi, '\n')
-            .replace(/<\/?(?:strong|b)\b[^>]*>/gi, '**')
-            .replace(/<[^>]*>/g, '')
-            .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    );
-    return keepBold ? markdown : markdown.replace(/\*\*([^*]+)\*\*/g, '$1');
-}
-
-/**
- * Shortens a long item.
+ * Cuts an item to the length limit on a whole character (a dangling half of a surrogate pair would render as junk).
  * @param item the item
  */
-function truncateReleaseNoteItem(item: string): string {
-    if (item.length <= MAX_RELEASE_NOTE_ITEM_LENGTH) return item;
-    return `${item
-        .slice(0, MAX_RELEASE_NOTE_ITEM_LENGTH - 3)
-        .replace(/\p{Surrogate}$/u, '')
-        .trimEnd()}...`;
+function shorten(item: string): string {
+    if (item.length <= ITEM_LENGTH_LIMIT) return item;
+    const cut = item.slice(0, ITEM_LENGTH_LIMIT - 3).replace(/[\ud800-\udbff]$/, '');
+    return `${cut.trimEnd()}...`;
 }
 
 /**
- * A line without Markdown marks, lowercased, for comparisons.
- * @param line the line
+ * One release body's items, newest first (GitHub lists changes oldest first), at most ITEM_LIMIT, plus how many there
+ * were in all.
+ * @param body the release body
  */
-function normalizeReleaseNoteLine(line: string): string {
-    return line
-        .toLowerCase()
-        .replace(/[*_`#]/g, '')
-        .trim();
-}
-
-/**
- * GitHub's generated headings and footers, which aren't notes.
- * @param line the line
- */
-function isIgnoredReleaseNoteLine(line: string): boolean {
-    const normalized = normalizeReleaseNoteLine(line);
-    return (
-        normalized === '' ||
-        normalized === "what's changed" ||
-        normalized === 'whats changed' ||
-        normalized.startsWith('compare: ') ||
-        normalized.includes('/compare/') ||
-        // The feed's HTML footer loses its compare URL to stripMarkup, leaving only the range.
-        /^full changelog: \S+\.\.\.\S+$/.test(normalized)
-    );
-}
-
-type ExtractedReleaseNoteItems = Omit<DesktopUpdateReleaseNote, 'version' | 'releasedAt'>;
-
-/**
- * A highlights paragraph followed by a list of fixes.
- * @param summary the summary part of the note
- */
-function extractReleaseNoteSummary(summary: string): ExtractedReleaseNoteItems {
-    let stats: string | undefined;
-    let footer: string | undefined;
-    const intro: string[] = [];
-    const items: string[] = [];
-    for (const rawLine of stripMarkup(summary, true).split('\n')) {
-        const line = rawLine
-            .trim()
-            .replace(/\s+/g, ' ')
-            .replace(/\s*\((?:#\d+(?:,\s*)?)+\)\.?$/, '')
-            .trim();
-        const plain = line.replace(/\*\*([^*]+)\*\*/g, '$1');
-        if (/^### Plus \d+ more /.test(plain)) {
-            footer = plain.slice(4);
-            continue;
-        }
-        if (plain === '' || /^#{1,6}\s+/.test(plain)) continue;
-        if (stats === undefined && /^v\S+ · /.test(plain)) {
-            stats = plain.slice(plain.indexOf(' · ') + 3);
-            continue;
-        }
-        if (/^[-*]\s+/.test(line)) {
-            items.push(line.replace(/^[-*]\s+/, ''));
-        } else {
-            intro.push(plain);
-        }
+function itemsOf(body: string): { items: string[]; totalItems: number } {
+    const all: string[] = [];
+    for (const raw of toPlainLines(body)) {
+        const line = cleanItem(raw);
+        const kind = classify(line);
+        if (kind === 'stop') break;
+        if (kind === 'item') all.push(shorten(line));
     }
-    return {
-        items,
-        totalItems: items.length + intro.length,
-        ...(intro.length > 0 ? { intro: intro.join(' ') } : {}),
-        ...(stats ? { stats } : {}),
-        ...(footer ? { footer } : {}),
-    };
+    return { items: all.slice(-ITEM_LIMIT).reverse(), totalItems: all.length };
+}
+
+/** electron-updater's per-release entry (fullChangelog). */
+interface ReleaseEntry {
+    version: string;
+    note?: string | null;
 }
 
 /**
- * A note's items (the last ones when there are many).
- * @param note the note
+ * Whether a value is a per-release entry.
+ * @param value one element of the list
  */
-function extractReleaseNoteItems(note: string | null | undefined): ExtractedReleaseNoteItems {
-    if (!note) return { items: [], totalItems: 0 };
-
-    // Generated summaries fold GitHub's full list under this exact <details> block.
-    const summaryEnd = note.search(/<details>\s*<summary>\s*Full changelog\s*<\/summary>/i);
-    if (summaryEnd >= 0) return extractReleaseNoteSummary(note.slice(0, summaryEnd));
-    const items: string[] = [];
-    let totalItems = 0;
-    for (const rawLine of stripMarkup(note).split('\n')) {
-        const item = rawLine
-            .trim()
-            .replace(/^[-*]\s+/, '')
-            .replace(/^\d+[.)]\s+/, '')
-            .replace(/\s+/g, ' ');
-        const normalized = normalizeReleaseNoteLine(item);
-        if (normalized === 'new contributors' || normalized === 'full changelog') break;
-        if (/^#{1,6}\s+/.test(item)) continue;
-        if (isIgnoredReleaseNoteLine(item)) continue;
-        totalItems += 1;
-        items.push(truncateReleaseNoteItem(item));
-        if (items.length > MAX_RELEASE_NOTE_ITEMS_PER_GROUP) items.shift();
-    }
-    return { items: items.toReversed(), totalItems };
+function isReleaseEntry(value: unknown): value is ReleaseEntry {
+    if (!value || typeof value !== 'object') return false;
+    const { version, note } = value as { version?: unknown; note?: unknown };
+    return typeof version === 'string' && (note == null || typeof note === 'string');
 }
 
 /**
- * When a release came out: the feed dates only the offered version.
- * @param version the release
- * @param offeredVersion the offered release
- * @param releaseDate the feed's date for the offered one
+ * electron-updater takes a plain-string body from the Atom entry it names in releaseName, which is the newest entry,
+ * not necessarily the offered release (when that one is off the feed's first page). Such notes would describe another
+ * version: they are used only when releaseName names the offered version.
+ * @param info the update-available info
+ * @returns the notes, or undefined when they belong to another release
  */
-function resolveReleasedAt(version: string, offeredVersion: string, releaseDate?: string): string | undefined {
-    if (version === offeredVersion && releaseDate) return releaseDate;
-    return undefined;
-}
-
-/** Notes for the offer, and how many releases were left out. */
-interface NormalizedDesktopUpdateReleaseNotes {
-    readonly releaseNotes: DesktopUpdateReleaseNote[];
-    readonly omittedReleaseCount: number;
-}
-
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * Untagged notes come from the feed entry named by releaseName, which is the newest entry when the offered release is
- * not on the feed's first page. Keep them only when that entry is the offered one.
- * @param info the update info
- * @returns the notes to use
- */
-export function releaseNotesOfOfferedVersion(info: {
-    readonly version: string;
-    readonly releaseNotes?: unknown;
-    readonly releaseName?: string | null | undefined;
-}): unknown {
-    if (typeof info.releaseNotes !== 'string' || !info.releaseName) return info.releaseNotes;
-    const namesVersion = new RegExp(`(?:^|[^\\w.-])v?${escapeRegExp(info.version)}(?![\\w.-])`);
-    return namesVersion.test(info.releaseName) ? info.releaseNotes : undefined;
+export function notesForOffer(info: { version: string; releaseNotes?: unknown; releaseName?: string | null }): unknown {
+    const { version, releaseNotes, releaseName } = info;
+    if (typeof releaseNotes !== 'string' || !releaseName) return releaseNotes;
+    // The version as a whole word ("v1.2.3", "Forge 1.2.3"), not as part of "1.2.30" or "11.2.3".
+    const quoted = version.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+    const named = new RegExp(`(?:^|[^\\w.-])v?${quoted}(?![\\w.-])`).test(releaseName);
+    return named ? releaseNotes : undefined;
 }
 
 /**
- * electron-updater's notes (a string, or a list with fullChangelog) as the page's release-note groups.
- * @param releaseNotes the notes
- * @param fallbackVersion the offered version (a plain string's version)
- * @param _channel the feed channel (stable only for now; the reference app filters the other track's notes)
- * @param releaseDate the offered release's date
+ * The offer's release notes as the page's groups: at most GROUP_LIMIT releases that have something to say, and how
+ * many more were left out.
+ * @param releaseNotes electron-updater's notes: one body, or a list of per-release entries
+ * @param offeredVersion the offered version (a single body belongs to it)
+ * @param releaseDate the feed's date for the offered version
  */
-export function normalizeDesktopUpdateReleaseNotes(
+export function releaseNoteGroups(
     releaseNotes: unknown,
-    fallbackVersion: string,
-    _channel: DesktopUpdateChannel,
+    offeredVersion: string,
     releaseDate?: string
-): NormalizedDesktopUpdateReleaseNotes {
-    const rawNotes =
-        typeof releaseNotes === 'string'
-            ? [{ version: fallbackVersion, note: releaseNotes }]
-            : Array.isArray(releaseNotes)
-              ? releaseNotes.filter(isElectronReleaseNoteInfo)
-              : [];
+): { releaseNotes: ReleaseNoteGroup[]; omittedReleaseCount: number } {
+    let entries: ReleaseEntry[] = [];
+    if (typeof releaseNotes === 'string') entries = [{ version: offeredVersion, note: releaseNotes }];
+    else if (Array.isArray(releaseNotes)) entries = releaseNotes.filter(isReleaseEntry);
 
-    const normalizedNotes = rawNotes.flatMap((entry) => {
-        const note = extractReleaseNoteItems(entry.note);
-        if (note.totalItems === 0 && !note.stats) return [];
-        const releasedAt = resolveReleasedAt(entry.version, fallbackVersion, releaseDate);
-        return [
-            {
-                version: entry.version,
-                ...note,
-                ...(releasedAt ? { releasedAt } : {}),
-            },
-        ];
-    });
-
+    const groups: ReleaseNoteGroup[] = [];
+    for (const entry of entries) {
+        const { items, totalItems } = itemsOf(entry.note ?? '');
+        if (totalItems === 0) continue;
+        const group: ReleaseNoteGroup = { version: entry.version, items, totalItems };
+        if (entry.version === offeredVersion && releaseDate) group.releasedAt = releaseDate;
+        groups.push(group);
+    }
     return {
-        releaseNotes: normalizedNotes.slice(0, MAX_RELEASE_NOTE_GROUPS),
-        omittedReleaseCount: Math.max(0, normalizedNotes.length - MAX_RELEASE_NOTE_GROUPS),
+        releaseNotes: groups.slice(0, GROUP_LIMIT),
+        omittedReleaseCount: Math.max(0, groups.length - GROUP_LIMIT),
     };
 }

@@ -15,26 +15,29 @@ import { basename } from 'node:path';
 
 /** The variables taken from a login shell. */
 export const LOGIN_SHELL_ENV_NAMES = [
+    // Finding tools, and the ones rpf itself reads.
     'PATH',
+    'PNPM_HOME',
+    'HOMEBREW_PREFIX',
+    'HOMEBREW_REPOSITORY',
+    'HOMEBREW_CELLAR',
     'CLAUDE_CONFIG_DIR',
     'RPF_CHROME',
+    // Networks behind a proxy or a private CA.
+    'HTTPS_PROXY',
+    'HTTP_PROXY',
+    'NO_PROXY',
+    'NODE_EXTRA_CA_CERTS',
+    'SSL_CERT_DIR',
+    'SSL_CERT_FILE',
+    // Locale, git over SSH, and the XDG folders tools keep their config in.
     'LANG',
-    'LC_ALL',
     'LC_CTYPE',
+    'LC_ALL',
     'SSH_AUTH_SOCK',
-    'HOMEBREW_PREFIX',
-    'HOMEBREW_CELLAR',
-    'HOMEBREW_REPOSITORY',
+    'XDG_RUNTIME_DIR',
     'XDG_CONFIG_HOME',
     'XDG_DATA_HOME',
-    'XDG_RUNTIME_DIR',
-    'SSL_CERT_FILE',
-    'SSL_CERT_DIR',
-    'NODE_EXTRA_CA_CERTS',
-    'HTTP_PROXY',
-    'HTTPS_PROXY',
-    'NO_PROXY',
-    'PNPM_HOME',
 ] as const;
 
 /** The variables taken from PowerShell on Windows. */

@@ -27,10 +27,10 @@ import { openDesktopLog } from './logs.ts';
 import { buildMenuTemplate, nextZoomLevel } from './menu.ts';
 import { errorPage, loadingPage, windowTitle } from './pages.ts';
 import { discoverShellEnv } from './shell-env.ts';
-import { DesktopUpdates } from './updates/desktop-updates.ts';
+import { UpdateService } from './updates/desktop-updates.ts';
 import { createElectronUpdater } from './updates/electron-updater.ts';
 import { saveRelaunchEnv, takeRelaunchEnv } from './updates/relaunch-env.ts';
-import type { DesktopRuntimeArch, DesktopUpdateState } from './updates/update-machine.ts';
+import type { RuntimeArch, UpdateState } from './updates/update-machine.ts';
 import {
     getInitialWindowBackgroundColor,
     getWindowTitleBarOptions,
@@ -104,7 +104,7 @@ let backend: BackendManager | null = null;
 let current: ReadyInfo | null = null;
 let quitting = false;
 /** The updater (configured at boot). */
-let updates: DesktopUpdates | null = null;
+let updates: UpdateService | null = null;
 /** The last failure's text, for the crash page's Copy log button. */
 let lastFailure = '';
 
@@ -402,11 +402,11 @@ function installMenu(): void {
  * The machine's and this build's CPU (an Intel build under Rosetta updates to the arm64 build).
  */
 function runtimeInfo(): {
-    hostArch: DesktopRuntimeArch;
-    appArch: DesktopRuntimeArch;
+    hostArch: RuntimeArch;
+    appArch: RuntimeArch;
     runningUnderArm64Translation: boolean;
 } {
-    const appArch: DesktopRuntimeArch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'x64' : 'other';
+    const appArch: RuntimeArch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'x64' : 'other';
     const translated = process.platform === 'darwin' && app.runningUnderARM64Translation === true;
     return { hostArch: translated ? 'arm64' : appArch, appArch, runningUnderArm64Translation: translated };
 }
@@ -418,7 +418,7 @@ function runtimeInfo(): {
 const envFlag = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v || '').trim());
 
 /**
- * Creates the updater and starts it (the reference app's DesktopUpdates.configure at startup): checks 15 s after start
+ * Creates the updater and starts it (UpdateService.configure at startup): checks 15 s after start
  * and every 4 h against the GitHub releases feed in app-update.yml, or a local mock feed for tests
  * (FORGE_DESKTOP_MOCK_UPDATES=1, FORGE_DESKTOP_MOCK_UPDATE_SERVER_PORT).
  */
@@ -428,7 +428,7 @@ function setupUpdates(): void {
             `updater${level === 'info' ? '' : ` ${level}`}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ''}`
         );
     const port = parseInt(process.env.FORGE_DESKTOP_MOCK_UPDATE_SERVER_PORT || '', 10);
-    updates = new DesktopUpdates({
+    updates = new UpdateService({
         // electron-updater's own log (feed URLs, download paths, installer arguments) goes to the desktop log too.
         updater: createElectronUpdater({
             info: (m) => log.write(`electron-updater: ${m}`),
@@ -472,7 +472,7 @@ function setupUpdates(): void {
                 quitting = v;
             },
         },
-        send: (state: DesktopUpdateState) => {
+        send: (state: UpdateState) => {
             for (const w of BrowserWindow.getAllWindows())
                 if (!w.isDestroyed()) w.webContents.send(IPC.updateState, state);
         },

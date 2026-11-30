@@ -1,6 +1,6 @@
 /**
  * The desktop updater without Electron (after the reference app's updates tests and updatesTestHarness): the state
- * machine, DesktopUpdates driven by a fake electron-updater (check, download, install with the server stopped first,
+ * machine, UpdateService driven by a fake electron-updater (check, download, install with the server stopped first,
  * a failed install's recovery, the not-applied detection, the re-check before installing, the schedule), the relaunch
  * environment, release notes, and the mock update server.
  *
@@ -11,31 +11,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startMockUpdateServer } from '../scripts/mock-update-server.ts';
 import {
-    AUTO_UPDATE_POLL_INTERVAL_MS,
-    AUTO_UPDATE_STARTUP_DELAY_MS,
-    BACKEND_QUIT_STOP_TIMEOUT_MS,
-    describeUpdateErrorCause,
-    DESKTOP_UPDATE_INSTALL_RECORD_FILE,
-    DesktopUpdates,
-    getAutoUpdateDisabledReason,
-    parseAppUpdateYml,
+    CHECK_INTERVAL_MS,
+    FIRST_CHECK_DELAY_MS,
+    SERVER_STOP_TIMEOUT_MS,
+    describeUpdateFailure,
+    INSTALL_RECORD_FILE,
+    UpdateService,
+    whyUpdatesAreOff,
+    readUpdateFeedConfig,
 } from '../src/updates/desktop-updates.ts';
-import {
-    ElectronUpdaterCheckForUpdatesError,
-    ElectronUpdaterDownloadUpdateError,
-    ElectronUpdaterQuitAndInstallError,
-    type ElectronUpdater,
-} from '../src/updates/electron-updater.ts';
+import { UpdaterOperationError, type ElectronUpdater } from '../src/updates/electron-updater.ts';
 import { RELAUNCH_ENV_MAX_AGE_MS, saveRelaunchEnv, takeRelaunchEnv } from '../src/updates/relaunch-env.ts';
-import { normalizeDesktopUpdateReleaseNotes, releaseNotesOfOfferedVersion } from '../src/updates/release-notes.ts';
+import { releaseNoteGroups, notesForOffer } from '../src/updates/release-notes.ts';
 import {
-    createInitialDesktopUpdateState,
-    reduceDesktopUpdateStateOnCheckFailure,
-    reduceDesktopUpdateStateOnDownloadFailure,
-    reduceDesktopUpdateStateOnNoUpdate,
-    reduceDesktopUpdateStateOnUpdateAvailable,
-    resolveNotAppliedInstallVersion,
-    type DesktopUpdateState,
+    startingUpdateState,
+    nextUpdateState,
+    unappliedTarget,
+    type UpdateState,
 } from '../src/updates/update-machine.ts';
 
 let failures = 0;
@@ -54,67 +46,70 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 // ---- the state machine
 const runtime = { hostArch: 'x64', appArch: 'x64', runningUnderArm64Translation: false } as const;
-const s0 = { ...createInitialDesktopUpdateState('0.1.0', runtime, 'latest'), enabled: true, status: 'idle' as const };
-const avail = reduceDesktopUpdateStateOnUpdateAvailable(s0, '0.1.1', 't');
+const s0 = { ...startingUpdateState('0.1.0', runtime, 'latest'), enabled: true, status: 'idle' as const };
+const avail = nextUpdateState(s0, { kind: 'offered', version: '0.1.1', at: 't' });
 ok('machine: an offer is available', avail.status === 'available' && avail.availableVersion === '0.1.1');
 const downloaded = { ...avail, status: 'downloaded' as const, downloadedVersion: '0.1.1', downloadPercent: 100 };
 ok(
     'machine: a failed check keeps a download installable',
-    reduceDesktopUpdateStateOnCheckFailure(downloaded, 'x', 't').status === 'downloaded'
+    nextUpdateState(downloaded, { kind: 'check-failed', message: 'x', at: 't' }).status === 'downloaded'
 );
 ok(
     'machine: a failed check without one is an error',
-    reduceDesktopUpdateStateOnCheckFailure(s0, 'x', 't').status === 'error'
+    nextUpdateState(s0, { kind: 'check-failed', message: 'x', at: 't' }).status === 'error'
 );
-ok('machine: no update keeps a download', reduceDesktopUpdateStateOnNoUpdate(downloaded, 't').status === 'downloaded');
-ok('machine: no update is up to date', reduceDesktopUpdateStateOnNoUpdate(avail, 't').status === 'up-to-date');
+ok(
+    'machine: no update keeps a download',
+    nextUpdateState(downloaded, { kind: 'nothing-newer', at: 't' }).status === 'downloaded'
+);
+ok(
+    'machine: no update is up to date',
+    nextUpdateState(avail, { kind: 'nothing-newer', at: 't' }).status === 'up-to-date'
+);
 ok(
     'machine: a failed download keeps the offer to retry',
-    reduceDesktopUpdateStateOnDownloadFailure(avail, 'x').status === 'available' &&
-        reduceDesktopUpdateStateOnDownloadFailure(avail, 'x').canRetry
+    nextUpdateState(avail, { kind: 'download-failed', message: 'x' }).status === 'available' &&
+        nextUpdateState(avail, { kind: 'download-failed', message: 'x' }).canRetry
 );
 ok(
     'machine: finding the downloaded version again stays downloaded',
-    reduceDesktopUpdateStateOnUpdateAvailable(downloaded, '0.1.1', 't').status === 'downloaded'
+    nextUpdateState(downloaded, { kind: 'offered', version: '0.1.1', at: 't' }).status === 'downloaded'
 );
 ok(
     'machine: not applied when the old version starts again',
-    resolveNotAppliedInstallVersion({ fromVersion: '0.1.0', targetVersion: '0.1.1' }, '0.1.0') === '0.1.1'
+    unappliedTarget({ fromVersion: '0.1.0', targetVersion: '0.1.1' }, '0.1.0') === '0.1.1'
 );
 ok(
     'machine: applied when the new version starts',
-    resolveNotAppliedInstallVersion({ fromVersion: '0.1.0', targetVersion: '0.1.1' }, '0.1.1') === null
+    unappliedTarget({ fromVersion: '0.1.0', targetVersion: '0.1.1' }, '0.1.1') === null
 );
 
 // ---- disabled reasons, app-update.yml, error descriptions
 const on = {
-    isPackaged: true,
+    hasFeed: true,
+    installed: true,
+    turnedOffByEnv: false,
     platform: 'win32' as NodeJS.Platform,
-    isDebPackage: false,
-    disabledByEnv: false,
-    hasUpdateFeedConfig: true,
+    debPackage: false,
 };
-ok('disabled: a packaged build with a feed updates', getAutoUpdateDisabledReason(on) === null);
-ok('disabled: no feed', /no update feed/.test(getAutoUpdateDisabledReason({ ...on, hasUpdateFeedConfig: false })!));
-ok(
-    'disabled: unpackaged',
-    /packaged production builds/.test(getAutoUpdateDisabledReason({ ...on, isPackaged: false })!)
-);
+ok('disabled: a packaged build with a feed updates', whyUpdatesAreOff(on) === null);
+ok('disabled: no feed', /no update feed/.test(whyUpdatesAreOff({ ...on, hasFeed: false })!));
+ok('disabled: unpackaged', /only installed builds/.test(whyUpdatesAreOff({ ...on, installed: false })!));
 ok(
     'disabled: the env switch',
-    /FORGE_DESKTOP_DISABLE_AUTO_UPDATE/.test(getAutoUpdateDisabledReason({ ...on, disabledByEnv: true })!)
+    /FORGE_DESKTOP_DISABLE_AUTO_UPDATE/.test(whyUpdatesAreOff({ ...on, turnedOffByEnv: true })!)
 );
-ok('disabled: Linux needs AppImage or deb', !!getAutoUpdateDisabledReason({ ...on, platform: 'linux' }));
+ok('disabled: Linux needs AppImage or deb', !!whyUpdatesAreOff({ ...on, platform: 'linux' }));
 ok(
     'app-update.yml: the GitHub feed',
-    parseAppUpdateYml('owner: Quixomatic\nrepo: rpf-desktop\nprovider: github\nupdaterCacheDirName: x-updater\n')
+    readUpdateFeedConfig('owner: Quixomatic\nrepo: rpf-desktop\nprovider: github\nupdaterCacheDirName: x-updater\n')
         ?.repo === 'rpf-desktop'
 );
-ok('app-update.yml: no provider is no feed', parseAppUpdateYml('owner: x\n') === null);
+ok('app-update.yml: no provider is no feed', readUpdateFeedConfig('owner: x\n') === null);
 ok(
     'errors: URLs and tokens are redacted',
     !/secret|example\.com/.test(
-        describeUpdateErrorCause(new Error('GET https://example.com/x?token=abc failed; token=secret'))
+        describeUpdateFailure(new Error('GET https://example.com/x?token=abc failed; token=secret'))
     )
 );
 
@@ -168,7 +163,7 @@ class FakeUpdater implements ElectronUpdater {
         if (this.holdChecks) await new Promise<void>((r) => (this.release = r));
         const a = this.answers.length ? this.answers.shift()! : this.lastOffer ? { version: this.lastOffer } : null;
         this.emit('checking-for-update');
-        if (a instanceof Error) throw new ElectronUpdaterCheckForUpdatesError('latest', a);
+        if (a instanceof Error) throw new UpdaterOperationError('check', 'latest', a);
         if (a) {
             this.lastOffer = a.version;
             this.emit('update-available', { ...a });
@@ -176,14 +171,15 @@ class FakeUpdater implements ElectronUpdater {
     }
     async downloadUpdate() {
         this.calls.push('download');
-        if (this.downloadFails) throw new ElectronUpdaterDownloadUpdateError('latest', new Error('net::ERR_FAILED'));
+        if (this.downloadFails) throw new UpdaterOperationError('download', 'latest', new Error('net::ERR_FAILED'));
         for (const percent of [5, 12, 55, 100]) this.emit('download-progress', { percent });
         writeFileSync(this.downloadedFile, 'exe');
         this.emit('update-downloaded', { version: this.lastOffer, downloadedFile: this.downloadedFile });
     }
     quitAndInstall(o: { isSilent: boolean; isForceRunAfter: boolean }) {
         this.calls.push(`quitAndInstall silent=${o.isSilent} forceRun=${o.isForceRunAfter}`);
-        if (this.installThrows) throw new ElectronUpdaterQuitAndInstallError('latest', true, true, new Error('spawn'));
+        if (this.installThrows)
+            throw new UpdaterOperationError('install', 'latest', new Error('spawn'), { silent: true, runAfter: true });
     }
     on(e: string, l: (...a: unknown[]) => void) {
         if (!this.listeners.has(e)) this.listeners.set(e, new Set());
@@ -222,7 +218,7 @@ class Clock {
 }
 
 /**
- * A DesktopUpdates over the fakes.
+ * A UpdateService over the fakes.
  * @param o overrides
  */
 function harness(
@@ -233,12 +229,12 @@ function harness(
     if (o.yml !== false) writeFileSync(yml, 'owner: Quixomatic\nrepo: rpf-desktop\nprovider: github\n');
     const updater = new FakeUpdater();
     const clock = new Clock();
-    const sent: DesktopUpdateState[] = [];
+    const sent: UpdateState[] = [];
     const lines: string[] = [];
     const backend = { running: true, stops: [] as number[], starts: 0 };
     let quitting = false;
     const runtimeDir = o.runtimeDir ?? join(dir, 'runtime');
-    const u = new DesktopUpdates({
+    const u = new UpdateService({
         updater,
         environment: {
             appVersion: o.appVersion ?? '0.1.0',
@@ -309,12 +305,12 @@ function harness(
     );
     // The schedule: the first check after 15 s, then every 4 h.
     h.updater.answers.push(null, null);
-    await h.clock.advance(AUTO_UPDATE_STARTUP_DELAY_MS - 1);
+    await h.clock.advance(FIRST_CHECK_DELAY_MS - 1);
     ok('schedule: nothing before 15 s', !h.updater.calls.includes('check'));
     await h.clock.advance(1);
     ok('schedule: a check at 15 s', h.updater.calls.filter((c) => c === 'check').length === 1);
     ok('schedule: up to date', h.u.getState().status === 'up-to-date');
-    await h.clock.advance(AUTO_UPDATE_POLL_INTERVAL_MS);
+    await h.clock.advance(CHECK_INTERVAL_MS);
     ok('schedule: another after 4 h', h.updater.calls.filter((c) => c === 'check').length === 2);
     h.u.dispose();
     ok(
@@ -353,7 +349,7 @@ function harness(
     ok('install: accepted (the app quits)', i.accepted && !i.completed);
     ok(
         'install: the server stopped first, with the quit timeout',
-        h.backend.stops.join() === String(BACKEND_QUIT_STOP_TIMEOUT_MS)
+        h.backend.stops.join() === String(SERVER_STOP_TIMEOUT_MS)
     );
     ok(
         'install: quitAndInstall silent, run after',
@@ -362,7 +358,7 @@ function harness(
     );
     ok('install: re-checked before installing', h.updater.calls.at(-2) === 'check');
     ok('install: the app is quitting', h.quitting());
-    const rec = JSON.parse(readFileSync(join(h.runtimeDir, DESKTOP_UPDATE_INSTALL_RECORD_FILE), 'utf8'));
+    const rec = JSON.parse(readFileSync(join(h.runtimeDir, INSTALL_RECORD_FILE), 'utf8'));
     ok('install: recorded 0.1.0 → 0.1.1', rec.fromVersion === '0.1.0' && rec.targetVersion === '0.1.1');
     ok('install: a second install is refused while quitting', !(await h.u.install()).accepted);
 
@@ -370,16 +366,12 @@ function harness(
     const old = harness({ runtimeDir: h.runtimeDir });
     old.u.configure();
     ok('next start: not applied is reported', old.u.getState().notAppliedVersion === '0.1.1');
-    ok(
-        'next start: the record stays while not applied',
-        existsSync(join(h.runtimeDir, DESKTOP_UPDATE_INSTALL_RECORD_FILE))
-    );
+    ok('next start: the record stays while not applied', existsSync(join(h.runtimeDir, INSTALL_RECORD_FILE)));
     const fresh = harness({ appVersion: '0.1.1', runtimeDir: h.runtimeDir });
     fresh.u.configure();
     ok(
         'next start: applied, the record goes',
-        fresh.u.getState().notAppliedVersion === undefined &&
-            !existsSync(join(h.runtimeDir, DESKTOP_UPDATE_INSTALL_RECORD_FILE))
+        fresh.u.getState().notAppliedVersion === undefined && !existsSync(join(h.runtimeDir, INSTALL_RECORD_FILE))
     );
 }
 
@@ -401,7 +393,7 @@ function harness(
             i.state.errorContext === 'install' &&
             /quit and install/.test(i.state.message || '')
     );
-    ok('install failure: no install record', !existsSync(join(h.runtimeDir, DESKTOP_UPDATE_INSTALL_RECORD_FILE)));
+    ok('install failure: no install record', !existsSync(join(h.runtimeDir, INSTALL_RECORD_FILE)));
     // An updater error during the install (macOS refusing the restart) recovers the same way.
     h.updater.installThrows = false;
     const p = h.u.install();
@@ -502,17 +494,16 @@ function harness(
 
 // ---- release notes
 {
-    const n = normalizeDesktopUpdateReleaseNotes(
+    const n = releaseNoteGroups(
         "## What's Changed\n- One by @a in #1\n- Two\n\n**Full Changelog**: v0.1.0...v0.1.1",
         '0.1.1',
-        'latest',
         '2026-11-30'
     );
     ok('notes: items, newest first, footers dropped', n.releaseNotes[0]?.items.join('|') === 'Two|One by @a in #1', n);
     ok('notes: the offered release is dated', n.releaseNotes[0]?.releasedAt === '2026-11-30');
     ok(
         'notes: a feed entry naming another version is not used',
-        releaseNotesOfOfferedVersion({ version: '0.1.1', releaseNotes: 'x', releaseName: 'v0.1.2' }) === undefined
+        notesForOffer({ version: '0.1.1', releaseNotes: 'x', releaseName: 'v0.1.2' }) === undefined
     );
 }
 

@@ -1,48 +1,51 @@
-; React Portal Forge: additions to electron-builder's NSIS template (included through nsis.include), after the
-; reference app's installer.nsh. customAppRunningMessages is a hook the reference app's patch to app-builder-lib adds to
-; the template's "app is running" check (patches/app-builder-lib@26.16.1.patch, applied through bun's
-; patchedDependencies): it runs when the app is found running, before the installer closes it.
+; React Portal Forge: our additions to electron-builder's NSIS installer, pulled in through the `nsis.include` build
+; option. The macros named custom* are hooks the template inserts when they are defined.
 
 !ifndef BUILD_UNINSTALLER
-  Var forgeAppWasRunning
+  ; 1 once the installer found the app running (and is about to close it); read again in customInstall.
+  Var forgeClosedRunningApp
 !endif
 
-; The app was running when the installer started. The reference app also renames the messages after the branding of
-; the copy that runs (its Alpha/Beta/Nightly builds share an install folder); Forge has one product name, so the
-; template's messages already name it.
-!macro customAppRunningMessages
+; Our hook in the template's "is the app running" check (patches/app-builder-lib@26.16.1.patch adds the insert point;
+; the stock template has none). It runs after a running copy was found and before the installer closes it. The
+; uninstaller has the same check; it has nothing to remember.
+!macro customOnAppRunning
   !ifndef BUILD_UNINSTALLER
-    StrCpy $forgeAppWasRunning 1
+    StrCpy $forgeClosedRunningApp 1
   !endif
 !macroend
 
 !macro customInstall
-  ; The Start menu shortcut carries the app id (com.turboforge.rpf), so taskbar pins and notifications group with
-  ; the running app.
+  ; Windows groups taskbar pins and notifications by the Start menu shortcut's app id (com.turboforge.rpf). The
+  ; template creates the shortcut only on a fresh install; an update keeps whatever is there, so a shortcut the user
+  ; deleted would stay gone. Make sure it exists, then stamp the app id on it.
   !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
     ${IfNot} ${FileExists} "$newStartMenuLink"
       !insertmacro createMenuDirectory
-      CreateShortCut "$newStartMenuLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
-      ClearErrors
-      WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
+      CreateShortCut "$newStartMenuLink" "$appExe" "" "" "" "" "" "${APP_DESCRIPTION}"
     ${EndIf}
+    ClearErrors
+    WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
   !endif
 
-  ; The template relaunches after a silent install only with --force-run (which the in-app updater passes); a silent
-  ; install from a package manager (WinGet) doesn't, so start the app again here when it was running.
+  ; After a silent install the template starts the app only when --force-run was passed. The in-app updater passes it;
+  ; a package manager (WinGet) upgrading in the background doesn't, so the app it closed would stay closed. Start it
+  ; again in that one case, as the signed-in user (the installer may run elevated).
   ${If} ${Silent}
-  ${AndIfNot} ${isForceRun}
-  ${AndIf} $forgeAppWasRunning == 1
-    HideWindow
-    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" ""
+    ${If} $forgeClosedRunningApp == 1
+      ${IfNot} ${isForceRun}
+        HideWindow
+        ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" ""
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 !macroend
 
-; The app registers rpforge:// for the current user when it starts (app.setAsDefaultProtocolClient writes
-; HKCU\Software\Classes\rpforge). Remove it with the app, so the link doesn't point at a missing exe; a later
-; install registers it again on first start. An update runs the old uninstaller too: the key stays then.
+; The app registers rpforge:// for the current user on start (app.setAsDefaultProtocolClient writes
+; HKCU\Software\Classes\rpforge). A real uninstall removes it, so the scheme doesn't point at a deleted exe; an update
+; also runs the old uninstaller, and then the key stays. A later install registers it again on first start.
 !macro customUnInstall
-  ${ifNot} ${isUpdated}
+  ${IfNot} ${isUpdated}
     DeleteRegKey HKCU "Software\Classes\rpforge"
-  ${endIf}
+  ${EndIf}
 !macroend

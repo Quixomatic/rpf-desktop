@@ -1,0 +1,17 @@
+diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+index 7d08e55f5ddf70e51ebd965803d001561bca6d71..898d6f859d37180ee31804722274f57bee399af6 100644
+--- a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
++++ b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+@@ -112,6 +112,12 @@
+ 
+     !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+     ${if} $R0 == 0
++      # React Portal Forge: the template has no hook between "the app is running" and closing it, and the installer
++      # (an update or a silent WinGet run) needs to know afterwards whether it closed a running copy, so it can start
++      # it again. installer.nsh defines customOnAppRunning; it runs here, in every mode, before the app is closed.
++      !ifmacrodef customOnAppRunning
++        !insertmacro customOnAppRunning
++      !endif
+       ${if} ${isUpdated}
+         # allow app to exit without explicit kill
+         Sleep 1000

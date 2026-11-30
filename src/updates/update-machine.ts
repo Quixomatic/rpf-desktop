@@ -1,369 +1,292 @@
 /**
- * The desktop updater's state and its transitions (.plans/forge-desktop.md §4.7, D5), after the reference app's
- * updates/updateMachine.ts and its DesktopUpdateState contract: pure functions, one per updater event, so the table is
- * tested without Electron (test/updates.ts). The page (forge-app lib/desktop-update.ts) reads the same shape.
+ * What the desktop updater shows, and how each thing that happens to it changes that (.plans/forge-desktop.md §4.7,
+ * D5). Pure data in, data out: desktop-updates.ts feeds it events and sends the result to the window, and
+ * test/updates.ts checks the transitions without Electron. The page (forge-app lib/desktop-update.ts) reads the same
+ * fields, so renaming one here is a change to that contract too.
  */
 
-/** Where the updater is. */
-export type DesktopUpdateStatus =
-    | 'disabled'
-    | 'idle'
-    | 'checking'
-    | 'up-to-date'
-    | 'available'
-    | 'downloading'
-    | 'downloaded'
-    | 'error';
+/** The CPU of the machine, or of the app build running on it. */
+export type RuntimeArch = 'arm64' | 'x64' | 'other';
 
-/** The CPU of the machine, and of the app build that runs on it. */
-export type DesktopRuntimeArch = 'arm64' | 'x64' | 'other';
-
-/** The update feed's channel (the app ships stable builds only for now: `latest`). */
-export type DesktopUpdateChannel = 'latest';
-
-/** What the app knows about the machine it runs on (an Intel build under Rosetta switches to arm64 by updating). */
-export interface DesktopRuntimeInfo {
-    hostArch: DesktopRuntimeArch;
-    appArch: DesktopRuntimeArch;
+/** Which CPUs are in play: an Intel build under Rosetta moves to the arm64 build through its next update. */
+export interface RuntimeInfo {
+    hostArch: RuntimeArch;
+    appArch: RuntimeArch;
     runningUnderArm64Translation: boolean;
 }
 
-/** One release's notes, as the update offer shows them (release-notes.ts). */
-export interface DesktopUpdateReleaseNote {
+/** The feed channel. Only stable builds ship, so there is one. */
+export type UpdateChannel = 'latest';
+
+/** The updater's phases, as the page names them (the page keeps the same list). */
+export const UPDATE_PHASES = [
+    'disabled',
+    'idle',
+    'checking',
+    'up-to-date',
+    'available',
+    'downloading',
+    'downloaded',
+    'error',
+] as const;
+
+/** One of UPDATE_PHASES. */
+export type UpdatePhase = (typeof UPDATE_PHASES)[number];
+
+/** One release's notes, already reduced to short plain-text items (release-notes.ts). */
+export interface ReleaseNoteGroup {
     version: string;
+    /** Newest first, at most a handful. */
     items: string[];
+    /** How many items the release had before trimming. */
     totalItems: number;
+    /** Only the offered release carries a date (the feed dates nothing else). */
     releasedAt?: string;
-    /** Paragraph-style summaries keep their fixes in `items`. */
-    intro?: string;
-    stats?: string;
-    footer?: string;
 }
 
-/** The updater's state, sent to the window on every change. */
-export interface DesktopUpdateState {
-    enabled: boolean;
-    status: DesktopUpdateStatus;
-    channel: DesktopUpdateChannel;
+/** Everything the window needs to draw the update pill and the About section. */
+export interface UpdateState {
+    // Identity of this install.
     currentVersion: string;
-    hostArch: DesktopRuntimeArch;
-    appArch: DesktopRuntimeArch;
+    channel: UpdateChannel;
+    hostArch: RuntimeArch;
+    appArch: RuntimeArch;
     runningUnderArm64Translation: boolean;
+
+    // Where the updater is.
+    enabled: boolean;
+    status: UpdatePhase;
+    checkedAt: string | null;
+
+    // The offer, and the copy of it on disk.
     availableVersion: string | null;
     downloadedVersion: string | null;
-    releaseNotes: DesktopUpdateReleaseNote[];
-    omittedReleaseCount: number;
     downloadPercent: number | null;
-    checkedAt: string | null;
+    releaseNotes: ReleaseNoteGroup[];
+    omittedReleaseCount: number;
+
+    // The last problem, if the current phase came from one.
     message: string | null;
     errorContext: 'check' | 'download' | 'install' | null;
     canRetry: boolean;
-    /** The version an update installed before this start did not apply (this app is still the old one). */
+
+    /** Set when the previous start installed this version and the app came back as the old one. */
     notAppliedVersion?: string;
 }
 
-/** The answer to a download or install request. */
-export interface DesktopUpdateActionResult {
+/** The answer to a download or install request from the page. */
+export interface UpdateActionResult {
     accepted: boolean;
     completed: boolean;
-    state: DesktopUpdateState;
+    state: UpdateState;
 }
 
-/** The answer to a check request. */
-export interface DesktopUpdateCheckResult {
+/** The answer to a check request from the page or the menu. */
+export interface UpdateCheckResult {
     checked: boolean;
-    state: DesktopUpdateState;
+    state: UpdateState;
 }
 
-/**
- * The status after a failed download: the offer stays when there is one.
- * @param currentState the state before
- */
-function nextStatusAfterDownloadFailure(currentState: DesktopUpdateState): DesktopUpdateStatus {
-    return currentState.availableVersion ? 'available' : 'error';
-}
-
-/**
- * Whether a failed download can be retried (there is still an offer).
- * @param currentState the state before
- */
-function getCanRetryAfterDownloadFailure(currentState: DesktopUpdateState): boolean {
-    return currentState.availableVersion !== null;
-}
-
-/**
- * The state before the updater is configured: off until configure() decides.
- * @param currentVersion the running app's version
- * @param runtimeInfo the machine's and the build's CPU
- * @param channel the feed channel
- */
-export function createInitialDesktopUpdateState(
-    currentVersion: string,
-    runtimeInfo: DesktopRuntimeInfo,
-    channel: DesktopUpdateChannel
-): DesktopUpdateState {
-    return {
-        enabled: false,
-        status: 'disabled',
-        channel,
-        currentVersion,
-        hostArch: runtimeInfo.hostArch,
-        appArch: runtimeInfo.appArch,
-        runningUnderArm64Translation: runtimeInfo.runningUnderArm64Translation,
-        availableVersion: null,
-        downloadedVersion: null,
-        releaseNotes: [],
-        omittedReleaseCount: 0,
-        downloadPercent: null,
-        checkedAt: null,
-        message: null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * A check starts. A downloaded update keeps its notes and its full progress.
- * @param state the state before
- * @param checkedAt now (ISO)
- */
-export function reduceDesktopUpdateStateOnCheckStart(state: DesktopUpdateState, checkedAt: string): DesktopUpdateState {
-    const hasDownloadedUpdate = state.downloadedVersion !== null;
-    return {
-        ...state,
-        status: 'checking',
-        checkedAt,
-        releaseNotes: hasDownloadedUpdate ? state.releaseNotes : [],
-        omittedReleaseCount: hasDownloadedUpdate ? state.omittedReleaseCount : 0,
-        message: null,
-        downloadPercent: hasDownloadedUpdate ? 100 : null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * A check failed. A downloaded update stays installable.
- * @param state the state before
- * @param message why
- * @param checkedAt now (ISO)
- */
-export function reduceDesktopUpdateStateOnCheckFailure(
-    state: DesktopUpdateState,
-    message: string,
-    checkedAt: string
-): DesktopUpdateState {
-    if (state.downloadedVersion !== null) {
-        return {
-            ...state,
-            status: 'downloaded',
-            message: null,
-            checkedAt,
-            downloadPercent: 100,
-            errorContext: null,
-            canRetry: true,
-        };
-    }
-
-    return {
-        ...state,
-        status: 'error',
-        message,
-        checkedAt,
-        downloadPercent: null,
-        errorContext: 'check',
-        canRetry: true,
-    };
-}
-
-/**
- * The feed offers a version. Finding the downloaded one again keeps it downloaded.
- * @param state the state before
- * @param version the offered version
- * @param checkedAt now (ISO)
- * @param releaseNotes its notes
- * @param omittedReleaseCount notes left out
- */
-export function reduceDesktopUpdateStateOnUpdateAvailable(
-    state: DesktopUpdateState,
-    version: string,
-    checkedAt: string,
-    releaseNotes: DesktopUpdateReleaseNote[] = [],
-    omittedReleaseCount = 0
-): DesktopUpdateState {
-    const isDownloadedVersion = state.downloadedVersion === version;
-    const preserveReleaseNotes = isDownloadedVersion && releaseNotes.length === 0;
-    return {
-        ...state,
-        status: isDownloadedVersion ? 'downloaded' : 'available',
-        availableVersion: version,
-        downloadedVersion: isDownloadedVersion ? version : null,
-        releaseNotes: preserveReleaseNotes ? state.releaseNotes : releaseNotes,
-        omittedReleaseCount: preserveReleaseNotes ? state.omittedReleaseCount : omittedReleaseCount,
-        downloadPercent: isDownloadedVersion ? 100 : null,
-        checkedAt,
-        message: null,
-        errorContext: null,
-        canRetry: isDownloadedVersion,
-    };
-}
-
-/**
- * The feed has nothing newer. A downloaded update stays installable.
- * @param state the state before
- * @param checkedAt now (ISO)
- */
-export function reduceDesktopUpdateStateOnNoUpdate(state: DesktopUpdateState, checkedAt: string): DesktopUpdateState {
-    if (state.downloadedVersion !== null) {
-        return {
-            ...state,
-            status: 'downloaded',
-            availableVersion: state.downloadedVersion,
-            downloadPercent: 100,
-            checkedAt,
-            message: null,
-            errorContext: null,
-            canRetry: true,
-        };
-    }
-
-    return {
-        ...state,
-        status: 'up-to-date',
-        availableVersion: null,
-        downloadedVersion: null,
-        releaseNotes: [],
-        omittedReleaseCount: 0,
-        downloadPercent: null,
-        checkedAt,
-        message: null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * A download starts.
- * @param state the state before
- */
-export function reduceDesktopUpdateStateOnDownloadStart(state: DesktopUpdateState): DesktopUpdateState {
-    return {
-        ...state,
-        status: 'downloading',
-        downloadPercent: 0,
-        message: null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * A download failed: the offer stays (retry), or it is an error.
- * @param state the state before
- * @param message why
- */
-export function reduceDesktopUpdateStateOnDownloadFailure(
-    state: DesktopUpdateState,
-    message: string
-): DesktopUpdateState {
-    return {
-        ...state,
-        status: nextStatusAfterDownloadFailure(state),
-        message,
-        downloadPercent: null,
-        errorContext: 'download',
-        canRetry: getCanRetryAfterDownloadFailure(state),
-    };
-}
-
-/**
- * Download progress.
- * @param state the state before
- * @param percent 0-100
- */
-export function reduceDesktopUpdateStateOnDownloadProgress(
-    state: DesktopUpdateState,
-    percent: number
-): DesktopUpdateState {
-    return {
-        ...state,
-        status: 'downloading',
-        downloadPercent: percent,
-        message: null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * The download finished.
- * @param state the state before
- * @param version the downloaded version
- */
-export function reduceDesktopUpdateStateOnDownloadComplete(
-    state: DesktopUpdateState,
-    version: string
-): DesktopUpdateState {
-    return {
-        ...state,
-        status: 'downloaded',
-        availableVersion: version,
-        downloadedVersion: version,
-        downloadPercent: 100,
-        message: null,
-        errorContext: null,
-        canRetry: true,
-    };
-}
-
-/**
- * The downloaded file is gone (a cache cleaner): back to an offer that downloads again.
- * @param state the state before
- */
-export function reduceDesktopUpdateStateOnDownloadLost(state: DesktopUpdateState): DesktopUpdateState {
-    if (state.downloadedVersion === null) return state;
-    return {
-        ...state,
-        status: 'available',
-        availableVersion: state.downloadedVersion,
-        downloadedVersion: null,
-        downloadPercent: null,
-        message: null,
-        errorContext: null,
-        canRetry: false,
-    };
-}
-
-/**
- * The install failed: the download stays, with the reason.
- * @param state the state before
- * @param message why
- */
-export function reduceDesktopUpdateStateOnInstallFailure(
-    state: DesktopUpdateState,
-    message: string
-): DesktopUpdateState {
-    return {
-        ...state,
-        status: 'downloaded',
-        message,
-        errorContext: 'install',
-        canRetry: true,
-    };
-}
-
-/** What an install recorded before quitting (the next start compares it with its own version). */
-export interface DesktopUpdateInstallRecord {
+/** Written just before quitAndInstall, read on the next start. */
+export interface InstallRecord {
     fromVersion: string;
     targetVersion: string;
 }
 
+/** Everything that moves the state. `at` is an ISO timestamp. */
+export type UpdateEvent =
+    | { kind: 'check-started'; at: string }
+    | { kind: 'check-failed'; at: string; message: string }
+    | { kind: 'offered'; at: string; version: string; notes?: ReleaseNoteGroup[]; omitted?: number }
+    | { kind: 'nothing-newer'; at: string }
+    | { kind: 'download-started' }
+    | { kind: 'download-progress'; percent: number }
+    | { kind: 'download-failed'; message: string }
+    | { kind: 'download-finished'; version: string }
+    | { kind: 'download-lost' }
+    | { kind: 'install-failed'; message: string }
+    | { kind: 'background-error'; at: string; message: string };
+
 /**
- * The version an install did not apply: the app started again as the version that installed it.
- * @param record the install record
- * @param appVersion this start's version
- * @returns the target version, or null when the install applied (or the record is someone else's)
+ * The state before configure() has looked at the build: off, nothing known.
+ * @param currentVersion the running app's version
+ * @param runtime the machine's and the build's CPU
+ * @param channel the feed channel
  */
-export function resolveNotAppliedInstallVersion(record: DesktopUpdateInstallRecord, appVersion: string): string | null {
-    return record.fromVersion === appVersion && record.targetVersion !== appVersion ? record.targetVersion : null;
+export function startingUpdateState(currentVersion: string, runtime: RuntimeInfo, channel: UpdateChannel): UpdateState {
+    return {
+        currentVersion,
+        channel,
+        hostArch: runtime.hostArch,
+        appArch: runtime.appArch,
+        runningUnderArm64Translation: runtime.runningUnderArm64Translation,
+        enabled: false,
+        status: 'disabled',
+        checkedAt: null,
+        availableVersion: null,
+        downloadedVersion: null,
+        downloadPercent: null,
+        releaseNotes: [],
+        omittedReleaseCount: 0,
+        message: null,
+        errorContext: null,
+        canRetry: false,
+    };
+}
+
+/**
+ * The state with `patch` applied and no problem reported: most events clear the last message, so that is the default
+ * and an event that reports one says so in its patch.
+ * @param state the state before
+ * @param patch the changed fields
+ */
+function settled(state: UpdateState, patch: Partial<UpdateState>): UpdateState {
+    return { ...state, message: null, errorContext: null, ...patch };
+}
+
+/**
+ * A download that is on disk stays the thing to install whatever a later check says. This is the state that keeps it
+ * (status and full progress), used by the check results that would otherwise drop it.
+ * @param state the state before (with a download)
+ * @param at when
+ * @param pointOfferAtDownload also make the offer the downloaded version (a check that found nothing newer)
+ */
+function keepingDownload(state: UpdateState, at: string, pointOfferAtDownload: boolean): UpdateState {
+    return settled(state, {
+        status: 'downloaded',
+        downloadPercent: 100,
+        checkedAt: at,
+        canRetry: true,
+        ...(pointOfferAtDownload ? { availableVersion: state.downloadedVersion } : {}),
+    });
+}
+
+/**
+ * The state after an event.
+ * @param state the state before
+ * @param event what happened
+ */
+export function nextUpdateState(state: UpdateState, event: UpdateEvent): UpdateState {
+    const hasDownload = state.downloadedVersion !== null;
+    switch (event.kind) {
+        case 'check-started':
+            // A download keeps its notes and progress while the feed is read again; anything else starts blank.
+            return settled(state, {
+                status: 'checking',
+                checkedAt: event.at,
+                releaseNotes: hasDownload ? state.releaseNotes : [],
+                omittedReleaseCount: hasDownload ? state.omittedReleaseCount : 0,
+                downloadPercent: hasDownload ? 100 : null,
+                canRetry: false,
+            });
+
+        case 'check-failed':
+            if (hasDownload) return keepingDownload(state, event.at, false);
+            return {
+                ...state,
+                status: 'error',
+                checkedAt: event.at,
+                downloadPercent: null,
+                message: event.message,
+                errorContext: 'check',
+                canRetry: true,
+            };
+
+        case 'offered': {
+            // Finding the version that is already downloaded is not a new offer.
+            const alreadyHave = state.downloadedVersion === event.version;
+            const notes = event.notes ?? [];
+            // A re-check of the downloaded version that came without notes keeps the ones shown.
+            const keepNotes = alreadyHave && notes.length === 0;
+            return settled(state, {
+                status: alreadyHave ? 'downloaded' : 'available',
+                checkedAt: event.at,
+                availableVersion: event.version,
+                downloadedVersion: alreadyHave ? event.version : null,
+                downloadPercent: alreadyHave ? 100 : null,
+                releaseNotes: keepNotes ? state.releaseNotes : notes,
+                omittedReleaseCount: keepNotes ? state.omittedReleaseCount : (event.omitted ?? 0),
+                canRetry: alreadyHave,
+            });
+        }
+
+        case 'nothing-newer':
+            if (hasDownload) return keepingDownload(state, event.at, true);
+            return settled(state, {
+                status: 'up-to-date',
+                checkedAt: event.at,
+                availableVersion: null,
+                downloadedVersion: null,
+                downloadPercent: null,
+                releaseNotes: [],
+                omittedReleaseCount: 0,
+                canRetry: false,
+            });
+
+        case 'download-started':
+            return settled(state, { status: 'downloading', downloadPercent: 0, canRetry: false });
+
+        case 'download-progress':
+            return settled(state, { status: 'downloading', downloadPercent: event.percent, canRetry: false });
+
+        case 'download-failed': {
+            // With an offer still known, the page goes back to it (and its Download button); without one it is an error.
+            const offerKnown = state.availableVersion !== null;
+            return {
+                ...state,
+                status: offerKnown ? 'available' : 'error',
+                downloadPercent: null,
+                message: event.message,
+                errorContext: 'download',
+                canRetry: offerKnown,
+            };
+        }
+
+        case 'download-finished':
+            return settled(state, {
+                status: 'downloaded',
+                availableVersion: event.version,
+                downloadedVersion: event.version,
+                downloadPercent: 100,
+                canRetry: true,
+            });
+
+        case 'download-lost':
+            // The file went away (a disk cleaner): offer the same version again, to be downloaded again.
+            if (!hasDownload) return state;
+            return settled(state, {
+                status: 'available',
+                availableVersion: state.downloadedVersion,
+                downloadedVersion: null,
+                downloadPercent: null,
+                canRetry: false,
+            });
+
+        case 'install-failed':
+            // The download is still there; the page offers the install again, with the reason.
+            return { ...state, status: 'downloaded', message: event.message, errorContext: 'install', canRetry: true };
+
+        case 'background-error':
+            // An updater error nobody asked for: shown, keeping whatever context the last action left.
+            return {
+                ...state,
+                status: 'error',
+                checkedAt: event.at,
+                downloadPercent: null,
+                message: event.message,
+                canRetry: state.availableVersion !== null || hasDownload,
+            };
+    }
+}
+
+/**
+ * Whether the last install did not take: the app that wrote the record started again instead of the new version.
+ * @param record what the install wrote before quitting
+ * @param runningVersion this start's version
+ * @returns the version that should have been installed, or null when the install applied (or the record is stale)
+ */
+export function unappliedTarget(record: InstallRecord, runningVersion: string): string | null {
+    const cameBackAsOld = record.fromVersion === runningVersion;
+    const wasAnUpgrade = record.targetVersion !== runningVersion;
+    return cameBackAsOld && wasAnUpgrade ? record.targetVersion : null;
 }

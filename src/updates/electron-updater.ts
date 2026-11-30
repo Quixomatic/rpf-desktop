@@ -1,112 +1,113 @@
 import { AppImageUpdater, autoUpdater } from 'electron-updater';
 
 /**
- * electron-updater behind a narrow service (after the reference app's electron/ElectronUpdater.ts): the updater
- * (desktop-updates.ts) only sees this interface, so its tests drive a fake one. Failures come back as typed errors
- * that name the operation and the channel.
+ * The slice of electron-updater the desktop updater uses, behind an interface so desktop-updates.ts never imports
+ * Electron and its tests can hand it a scripted fake. Calls that can fail throw UpdaterOperationError, which says which
+ * call failed and on which channel.
  */
 
 type AutoUpdater = typeof autoUpdater;
-type SpawnLog = (cmd: string, args?: string[], ...rest: unknown[]) => Promise<boolean>;
 
-// Electron holds the AppImage runtime's keepalive pipe and some files without O_CLOEXEC; a relaunched AppImage inherits
-// them, so old runtimes and FUSE mounts never exit. bash (AppRun already needs it; dash cannot close multi-digit fds)
-// closes them before exec'ing the AppImage. -p skips BASH_ENV and exported functions in the helper only; the AppImage
-// still receives both.
-const CLOSE_INHERITED_FDS_THEN_EXEC =
-    'for fd in /proc/self/fd/*; do fd=${fd##*/}; case $fd in *[!0-9]*|[012]) ;; *) eval "exec $fd>&-" ;; esac; done; exec "$@"';
+/** What setFeedURL accepts (the generic provider for the local test feed). */
+export type UpdaterFeed = Parameters<AutoUpdater['setFeedURL']>[0];
+
+/** The electron-updater calls that can fail. */
+export type UpdaterOperation = 'check' | 'download' | 'install';
+
+/** One electron-updater call failed; `cause` is what it threw. */
+export class UpdaterOperationError extends Error {
+    readonly operation: UpdaterOperation;
+    readonly channel: string | null;
+    override readonly cause: unknown;
+    /** For an install: how quitAndInstall was asked to run. */
+    readonly install?: { silent: boolean; runAfter: boolean };
+
+    /**
+     * @param operation the call that failed
+     * @param channel the feed channel at the time
+     * @param cause what it threw
+     * @param install for an install, its flags
+     */
+    constructor(
+        operation: UpdaterOperation,
+        channel: string | null,
+        cause: unknown,
+        install?: { silent: boolean; runAfter: boolean }
+    ) {
+        const on = `(channel ${channel ?? 'default'})`;
+        const what =
+            operation === 'check'
+                ? `Could not check for updates ${on}.`
+                : operation === 'download'
+                  ? `Could not download the update ${on}.`
+                  : `Could not quit and install the update ${on}; silent ${install?.silent}, restart after ${install?.runAfter}.`;
+        super(what);
+        this.name = 'UpdaterOperationError';
+        this.operation = operation;
+        this.channel = channel;
+        this.cause = cause;
+        if (install) this.install = install;
+    }
+}
+
+/** What the desktop updater calls on electron-updater. */
+export interface ElectronUpdater {
+    setFeedURL(feed: UpdaterFeed): void;
+    setAutoDownload(on: boolean): void;
+    setAutoInstallOnAppQuit(on: boolean): void;
+    setChannel(channel: string): void;
+    setAllowPrerelease(on: boolean): void;
+    allowDowngrade(): boolean;
+    setAllowDowngrade(on: boolean): void;
+    setFullChangelog(on: boolean): void;
+    setDisableDifferentialDownload(on: boolean): void;
+    /** @throws UpdaterOperationError (operation `check`) */
+    checkForUpdates(): Promise<void>;
+    /** @throws UpdaterOperationError (operation `download`) */
+    downloadUpdate(): Promise<void>;
+    /** @throws UpdaterOperationError (operation `install`) */
+    quitAndInstall(flags: { isSilent: boolean; isForceRunAfter: boolean }): void;
+    /**
+     * Subscribes to an electron-updater event.
+     * @returns a function that unsubscribes
+     */
+    on(event: string, listener: (...args: unknown[]) => void): () => void;
+}
 
 /**
- * Makes the AppImage updater relaunch through a shell that closes inherited descriptors first.
+ * Linux AppImage only. The running app leaks file descriptors to whatever it spawns (Electron opens some without
+ * close-on-exec, the AppImage runtime's keepalive pipe among them). When the updater starts the new AppImage, those
+ * leaks keep the old runtime and its FUSE mount alive forever. So the new AppImage is started through bash, which
+ * closes every descriptor above stderr and then execs it with the original arguments. bash, not sh: dash can't close
+ * two-digit descriptors, and AppRun needs bash anyway. `-p` keeps BASH_ENV and exported functions out of this little
+ * helper (the AppImage itself still gets the full environment).
+ */
+const EXEC_WITHOUT_LEAKED_FDS =
+    'for p in /proc/$$/fd/*; do n=${p##*/}; case $n in 0|1|2|*[!0-9]*) continue ;; esac; eval "exec $n>&-"; done; exec "$@"';
+
+/** AppImage updaters whose relaunch already goes through the helper. */
+const routedAppImageUpdaters = new WeakSet<object>();
+
+/**
+ * Makes an AppImage updater start the new version through EXEC_WITHOUT_LEAKED_FDS. electron-updater starts it with
+ * its own spawnLog(command, args, ...); that method is wrapped on this instance (once) to run `bash -p -c <helper>
+ * <command> <command> <args...>`, where the helper's "$@" is the original command line.
  * @param updater the AppImage updater
  */
-const relaunchWithoutInheritedDescriptors = (updater: AppImageUpdater) => {
-    const spawnLog = (AppImageUpdater.prototype as unknown as { spawnLog: SpawnLog }).spawnLog;
-    (updater as unknown as { spawnLog: SpawnLog }).spawnLog = function (cmd, args = [], ...rest) {
-        return spawnLog.call(this, 'bash', ['-p', '-c', CLOSE_INHERITED_FDS_THEN_EXEC, cmd, cmd, ...args], ...rest);
-    };
-};
-
-export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater['setFeedURL']>[0];
-
-/** A check failed (the feed couldn't be read, or it had nothing valid). */
-export class ElectronUpdaterCheckForUpdatesError extends Error {
-    readonly _tag = 'ElectronUpdaterCheckForUpdatesError';
-    /**
-     * @param channel the feed channel
-     * @param cause what failed
-     */
-    constructor(
-        readonly channel: string | null,
-        readonly cause: unknown
-    ) {
-        super(`Electron updater failed to check for updates on channel ${channel ?? 'default'}.`);
-    }
-}
-
-/** A download failed. */
-export class ElectronUpdaterDownloadUpdateError extends Error {
-    readonly _tag = 'ElectronUpdaterDownloadUpdateError';
-    /**
-     * @param channel the feed channel
-     * @param cause what failed
-     */
-    constructor(
-        readonly channel: string | null,
-        readonly cause: unknown
-    ) {
-        super(`Electron updater failed to download the update on channel ${channel ?? 'default'}.`);
-    }
-}
-
-/** quitAndInstall threw (the installer couldn't start). */
-export class ElectronUpdaterQuitAndInstallError extends Error {
-    readonly _tag = 'ElectronUpdaterQuitAndInstallError';
-    /**
-     * @param channel the feed channel
-     * @param isSilent the install was silent
-     * @param isForceRunAfter the app was to start after the install
-     * @param cause what failed
-     */
-    constructor(
-        readonly channel: string | null,
-        readonly isSilent: boolean,
-        readonly isForceRunAfter: boolean,
-        readonly cause: unknown
-    ) {
-        super(
-            `Electron updater failed to quit and install the update on channel ${channel ?? 'default'} (silent: ${isSilent}, force run after: ${isForceRunAfter}).`
-        );
-    }
-}
-
-/** What the desktop updater uses of electron-updater. */
-export interface ElectronUpdater {
-    setFeedURL(options: ElectronUpdaterFeedUrl): void;
-    setAutoDownload(value: boolean): void;
-    setAutoInstallOnAppQuit(value: boolean): void;
-    setChannel(channel: string): void;
-    setAllowPrerelease(value: boolean): void;
-    allowDowngrade(): boolean;
-    setAllowDowngrade(value: boolean): void;
-    setFullChangelog(value: boolean): void;
-    setDisableDifferentialDownload(value: boolean): void;
-    /** @throws ElectronUpdaterCheckForUpdatesError */
-    checkForUpdates(): Promise<void>;
-    /** @throws ElectronUpdaterDownloadUpdateError */
-    downloadUpdate(): Promise<void>;
-    /** @throws ElectronUpdaterQuitAndInstallError */
-    quitAndInstall(options: { isSilent: boolean; isForceRunAfter: boolean }): void;
-    /**
-     * Listens to an updater event.
-     * @returns the unsubscribe
-     */
-    on(eventName: string, listener: (...args: unknown[]) => void): () => void;
+function routeAppImageRelaunch(updater: AppImageUpdater): void {
+    if (routedAppImageUpdaters.has(updater)) return;
+    routedAppImageUpdaters.add(updater);
+    type Spawn = (command: string, args?: string[], ...more: unknown[]) => Promise<boolean>;
+    const target = updater as unknown as { spawnLog: Spawn };
+    const spawn = target.spawnLog.bind(updater);
+    // $0 of the helper is the command too, so ps shows the AppImage's name rather than "bash".
+    target.spawnLog = (command, args = [], ...more) =>
+        spawn('bash', ['-p', '-c', EXEC_WITHOUT_LEAKED_FDS, command, command, ...args], ...more);
 }
 
 /**
- * The real one, over electron-updater's autoUpdater.
- * @param logger where electron-updater's own log goes
+ * The real updater: electron-updater's autoUpdater.
+ * @param logger where electron-updater's own log lines go
  */
 export function createElectronUpdater(logger?: {
     info(m: unknown): void;
@@ -114,62 +115,47 @@ export function createElectronUpdater(logger?: {
     error(m: unknown): void;
 }): ElectronUpdater {
     if (logger) autoUpdater.logger = logger;
+    const emitter = autoUpdater as unknown as {
+        on(event: string, listener: (...args: unknown[]) => void): void;
+        off(event: string, listener: (...args: unknown[]) => void): void;
+    };
     return {
-        setFeedURL: (options) => autoUpdater.setFeedURL(options),
-        setAutoDownload: (value) => {
-            autoUpdater.autoDownload = value;
-        },
-        setAutoInstallOnAppQuit: (value) => {
-            autoUpdater.autoInstallOnAppQuit = value;
-        },
-        setChannel: (channel) => {
-            autoUpdater.channel = channel;
-        },
-        setAllowPrerelease: (value) => {
-            autoUpdater.allowPrerelease = value;
-        },
+        setFeedURL: (feed) => autoUpdater.setFeedURL(feed),
+        setAutoDownload: (on) => void (autoUpdater.autoDownload = on),
+        setAutoInstallOnAppQuit: (on) => void (autoUpdater.autoInstallOnAppQuit = on),
+        setChannel: (channel) => void (autoUpdater.channel = channel),
+        setAllowPrerelease: (on) => void (autoUpdater.allowPrerelease = on),
         allowDowngrade: () => autoUpdater.allowDowngrade,
-        setAllowDowngrade: (value) => {
-            autoUpdater.allowDowngrade = value;
-        },
-        setFullChangelog: (value) => {
-            autoUpdater.fullChangelog = value;
-        },
-        setDisableDifferentialDownload: (value) => {
-            autoUpdater.disableDifferentialDownload = value;
-        },
-        checkForUpdates: async () => {
+        setAllowDowngrade: (on) => void (autoUpdater.allowDowngrade = on),
+        setFullChangelog: (on) => void (autoUpdater.fullChangelog = on),
+        setDisableDifferentialDownload: (on) => void (autoUpdater.disableDifferentialDownload = on),
+        async checkForUpdates() {
             const channel = autoUpdater.channel;
-            try {
-                await autoUpdater.checkForUpdates();
-            } catch (cause) {
-                throw new ElectronUpdaterCheckForUpdatesError(channel, cause);
-            }
+            await autoUpdater.checkForUpdates().catch((cause: unknown) => {
+                throw new UpdaterOperationError('check', channel, cause);
+            });
         },
-        downloadUpdate: async () => {
+        async downloadUpdate() {
             const channel = autoUpdater.channel;
-            try {
-                await autoUpdater.downloadUpdate();
-            } catch (cause) {
-                throw new ElectronUpdaterDownloadUpdateError(channel, cause);
-            }
+            await autoUpdater.downloadUpdate().catch((cause: unknown) => {
+                throw new UpdaterOperationError('download', channel, cause);
+            });
         },
-        quitAndInstall: ({ isSilent, isForceRunAfter }) => {
+        quitAndInstall({ isSilent, isForceRunAfter }) {
             const channel = autoUpdater.channel;
-            if (autoUpdater instanceof AppImageUpdater) relaunchWithoutInheritedDescriptors(autoUpdater);
+            if (autoUpdater instanceof AppImageUpdater) routeAppImageRelaunch(autoUpdater);
             try {
                 autoUpdater.quitAndInstall(isSilent, isForceRunAfter);
             } catch (cause) {
-                throw new ElectronUpdaterQuitAndInstallError(channel, isSilent, isForceRunAfter, cause);
+                throw new UpdaterOperationError('install', channel, cause, {
+                    silent: isSilent,
+                    runAfter: isForceRunAfter,
+                });
             }
         },
-        on: (eventName, listener) => {
-            const target = autoUpdater as unknown as {
-                on(e: string, l: (...args: unknown[]) => void): void;
-                removeListener(e: string, l: (...args: unknown[]) => void): void;
-            };
-            target.on(eventName, listener);
-            return () => target.removeListener(eventName, listener);
+        on(event, listener) {
+            emitter.on(event, listener);
+            return () => emitter.off(event, listener);
         },
     };
 }
