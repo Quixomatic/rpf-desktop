@@ -3,6 +3,23 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## Unreleased
+
+- **A dev copy for local builds.** Local builds and unpackaged runs are now "React Portal Forge Dev"
+  (`src/identity.ts`): app id `com.turboforge.rpf.dev`, install folder `rpforge-dev`, its own Start menu and uninstall
+  entries, Electron profile (`React Portal Forge Dev`), deep-link scheme `rpforge-dev://` and rpf home `~/.rpforge-dev`,
+  with no update feed and the updater off, a `DEV` badge on every page and "(dev)" after the version in About. It
+  installs, runs and uninstalls beside the official app without touching it: the uninstaller removes only its own
+  scheme's registration (the NSIS include now gets the scheme from the build).
+- **Choosing the identity.** `scripts/build-desktop-artifact.ts` takes `--identity release|dev|test`
+  (`--release-identity`, `--test-identity`); without one, CI builds are the official app and local builds the dev
+  copy. `--signed` refuses anything but the official identity. Each build writes `build-identity.json`, and the
+  release workflow builds with `--release-identity` and checks the result with the new `scripts/check-identity.ts`
+  before uploading.
+- An unpackaged run's Electron profile is set explicitly to the copy's own folder, so `pnpm dev` no longer shares the
+  installed app's window state and caches. The build keeps electron-builder's Electron download (`ELECTRON_CACHE`) in
+  `stage/cache` with its other caches.
+
 ## 1.0.0 (2026-11-30)
 
 - First release as its own repository, split out of the React Portal tooling with its history. Earlier changes are in

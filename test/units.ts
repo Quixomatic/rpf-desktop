@@ -32,7 +32,17 @@ import {
     readWindowState,
     writeWindowState,
 } from '#src/window-state.ts';
-import { createBuildConfig, FILE_EXCLUSIONS, TEST_IDENTITY } from '../scripts/build-desktop-artifact.ts';
+import {
+    createBuildConfig,
+    DEV_IDENTITY,
+    FILE_EXCLUSIONS,
+    installerInclude,
+    RELEASE_IDENTITY,
+    TEST_IDENTITY,
+} from '../scripts/build-desktop-artifact.ts';
+import { artifactOwner, identityProblems } from '../scripts/check-identity.ts';
+import { badgeCss, buildIdentityKind, IDENTITIES, identityHome, resolveIdentity } from '#src/identity.ts';
+import { whyUpdatesAreOff } from '#src/updates/desktop-updates.ts';
 import { isManifestName, manifestToYaml, mergeManifests, verifyManifest } from '../scripts/update-manifests.ts';
 import {
     getInitialWindowBackgroundColor,
@@ -501,6 +511,176 @@ ok(
     ok(
         'chrome: themes from the page checked',
         isDesktopTheme('system') && !isDesktopTheme('blue') && !isDesktopTheme(1)
+    );
+}
+
+// ---- identities (identity.ts): the dev copy shares nothing with the official app
+{
+    const rel = IDENTITIES.release;
+    const dev = IDENTITIES.dev;
+    ok(
+        'identity: the official app is unchanged',
+        rel.productName === 'React Portal Forge' &&
+            rel.appId === 'com.turboforge.rpf' &&
+            rel.executableName === 'react-portal-forge' &&
+            rel.scheme === 'rpforge' &&
+            rel.homeDirName === '.rpforge' &&
+            rel.updates &&
+            rel.badge === ''
+    );
+    ok(
+        'identity: the dev copy has its own name, id, executable, scheme and home, and no updates',
+        dev.productName === 'React Portal Forge Dev' &&
+            dev.appId === 'com.turboforge.rpf.dev' &&
+            dev.executableName === 'rpforge-dev' &&
+            !dev.executableName.startsWith(rel.executableName) &&
+            dev.scheme === 'rpforge-dev' &&
+            dev.homeDirName === '.rpforge-dev' &&
+            !dev.updates &&
+            dev.badge === 'DEV'
+    );
+    ok(
+        'identity: packaged builds read their package.json (none = official)',
+        resolveIdentity({ packaged: true, packageField: 'dev', env: {} }).kind === 'dev' &&
+            resolveIdentity({ packaged: true, packageField: undefined, env: {} }).kind === 'release' &&
+            resolveIdentity({ packaged: true, packageField: 'bogus', env: {} }).kind === 'release'
+    );
+    ok(
+        "identity: the environment can't change a packaged build",
+        resolveIdentity({ packaged: true, packageField: 'release', env: { FORGE_DESKTOP_IDENTITY: 'dev' } }).kind ===
+            'release'
+    );
+    ok(
+        'identity: unpackaged runs are the dev copy unless FORGE_DESKTOP_IDENTITY says otherwise',
+        resolveIdentity({ packaged: false, env: {} }).kind === 'dev' &&
+            resolveIdentity({ packaged: false, env: { FORGE_DESKTOP_IDENTITY: 'Release' } }).kind === 'release'
+    );
+    const user = process.platform === 'win32' ? 'C:\\Users\\me' : '/home/me';
+    ok(
+        'identity: homes (~/.rpforge-dev for dev, RPFORGE_HOME wins)',
+        identityHome(dev, {}, user) === join(user, '.rpforge-dev') &&
+            identityHome(rel, {}, user) === join(user, '.rpforge') &&
+            identityHome(dev, { RPFORGE_HOME: join(user, 'x') }, user) === join(user, 'x')
+    );
+    ok(
+        'identity: local builds default to dev, CI to the official app',
+        buildIdentityKind({ env: {} }) === 'dev' &&
+            buildIdentityKind({ env: { CI: 'true' } }) === 'release' &&
+            buildIdentityKind({ env: { CI: 'false' } }) === 'dev'
+    );
+    ok(
+        'identity: explicit flags win over CI',
+        buildIdentityKind({ identity: 'dev', env: { CI: 'true' } }) === 'dev' &&
+            buildIdentityKind({ releaseIdentity: true, env: {} }) === 'release' &&
+            buildIdentityKind({ testIdentity: true, env: {} }) === 'test'
+    );
+    let conflict = '';
+    try {
+        buildIdentityKind({ identity: 'dev', releaseIdentity: true, env: {} });
+    } catch (e) {
+        conflict = (e as Error).message;
+    }
+    ok('identity: conflicting flags are refused', /Conflicting/.test(conflict), conflict);
+    let unknown = '';
+    try {
+        buildIdentityKind({ identity: 'prod', env: {} });
+    } catch (e) {
+        unknown = (e as Error).message;
+    }
+    ok('identity: unknown names are refused', /Unknown/.test(unknown), unknown);
+    ok(
+        'identity: the badge is CSS only, its text sanitized',
+        badgeCss('DEV').includes('content:"DEV"') &&
+            badgeCss('DEV').includes('pointer-events:none') &&
+            !badgeCss('a"}body{x').includes('"}')
+    );
+
+    const devCfg = createBuildConfig('win', 'nsis', '0.1.0', false, 'x64', 'sidecar', DEV_IDENTITY) as any;
+    ok(
+        'config (dev identity): its own id, name, artifacts and scheme',
+        devCfg.appId === 'com.turboforge.rpf.dev' &&
+            devCfg.productName === 'React Portal Forge Dev' &&
+            devCfg.artifactName.startsWith('React-Portal-Forge-Dev-') &&
+            devCfg.protocols[0].schemes.join() === 'rpforge-dev'
+    );
+    ok('config (dev identity): no update feed at all', devCfg.publish === null);
+    ok(
+        'config (release / test): the official scheme',
+        (createBuildConfig('win', 'nsis', '0.1.0', false, 'x64', 'sidecar', RELEASE_IDENTITY) as any).protocols[0]
+            .schemes[0] === 'rpforge'
+    );
+    const nshDev = installerInclude('!macro customUnInstall\n!macroend\n', DEV_IDENTITY);
+    ok(
+        "installer include: the dev copy's uninstaller cleans up rpforge-dev only",
+        nshDev.includes('!define FORGE_SCHEME "rpforge-dev"') &&
+            nshDev.indexOf('FORGE_SCHEME') < nshDev.indexOf('customUnInstall')
+    );
+    ok(
+        'installer include: the official scheme for the release',
+        installerInclude('', RELEASE_IDENTITY).includes('!define FORGE_SCHEME "rpforge"')
+    );
+
+    ok(
+        'check-identity: artifact owners (longest stem wins)',
+        artifactOwner('React-Portal-Forge-1.0.0-x64.exe') === 'release' &&
+            artifactOwner('React-Portal-Forge-Dev-1.0.0-x64.exe') === 'dev' &&
+            artifactOwner('React-Portal-Forge-Test-1.0.0-x64.exe') === 'test' &&
+            artifactOwner('latest.yml') === null
+    );
+    const relRecord = { kind: 'release', productName: rel.productName, appId: rel.appId, scheme: rel.scheme };
+    ok(
+        'check-identity: an official build passes',
+        identityProblems(relRecord, ['React-Portal-Forge-1.0.0-x64.exe', 'latest.yml'], 'release').length === 0
+    );
+    ok(
+        'check-identity: a dev build fails the release check',
+        identityProblems(
+            { kind: 'dev', productName: dev.productName, appId: dev.appId, scheme: dev.scheme },
+            ['React-Portal-Forge-Dev-1.0.0-x64.exe'],
+            'release'
+        ).length >= 2
+    );
+    ok(
+        "check-identity: another copy's artifact beside a release fails",
+        identityProblems(
+            relRecord,
+            ['React-Portal-Forge-1.0.0-x64.exe', 'React-Portal-Forge-Dev-1.0.0-x64.exe'],
+            'release'
+        ).length === 1
+    );
+    ok('check-identity: no record fails', identityProblems(null, [], 'release').length === 1);
+
+    const off = {
+        hasFeed: true,
+        installed: true,
+        turnedOffByEnv: false,
+        platform: 'win32' as const,
+        debPackage: false,
+    };
+    ok('updates: the official installed app may update', whyUpdatesAreOff(off) === null);
+    ok(
+        'updates: the dev copy never does, even with a (mock) feed',
+        /never updates itself/.test(whyUpdatesAreOff({ ...off, identityWithoutUpdates: dev.productName }) || '')
+    );
+
+    const devLink = `rpforge-dev://open?dir=${encodeURIComponent(abs)}`;
+    ok(
+        'links: the dev copy answers rpforge-dev:// only',
+        parseDeepLink(devLink, 'rpforge-dev')?.kind === 'open' &&
+            parseDeepLink(`rpforge://open?dir=${encodeURIComponent(abs)}`, 'rpforge-dev') === null
+    );
+    ok("links: the official app ignores the dev copy's links", parseDeepLink(devLink) === null);
+    ok(
+        'links: argv lookup by scheme',
+        findDeepLinkArg(['app.exe', devLink], 'rpforge-dev') === devLink &&
+            findDeepLinkArg(['app.exe', devLink]) === undefined
+    );
+    const q = new DeepLinkQueue('rpforge-dev');
+    ok('links: a dev queue refuses official links', !q.push('rpforge://focus') && q.push('rpforge-dev://focus'));
+    ok(
+        'window title: the copy names itself',
+        windowTitle('rpf forge · p', 'React Portal Forge Dev') === 'React Portal Forge Dev · p' &&
+            windowTitle('Forge', 'React Portal Forge Dev') === 'React Portal Forge Dev'
     );
 }
 

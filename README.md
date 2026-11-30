@@ -82,6 +82,35 @@ nodeLinker: hoisted
 needs Node 24+ and Bun 1.4+. An unpackaged run uses the rpf-cli build next to this repository, so build rpf first
 (`pnpm build` in rpf-cli). `RPFORGE_HOME` points the app at another rpf home, as everywhere in rpf.
 
+### The dev copy: test without touching the installed app
+
+Local builds and unpackaged runs are **React Portal Forge Dev**, a separate app that installs and runs beside the
+official one without sharing anything with it (`src/identity.ts`):
+
+| | Official (CI releases) | Dev (local builds, `pnpm dev` / `pnpm start`) |
+|---|---|---|
+| Name (window, Start menu, uninstall entry) | React Portal Forge | React Portal Forge Dev, with a `DEV` badge on every page and "(dev)" after the version in About |
+| App id | `com.turboforge.rpf` | `com.turboforge.rpf.dev` |
+| Install folder (Windows) | `%LOCALAPPDATA%\Programs\react-portal-forge` | `%LOCALAPPDATA%\Programs\rpforge-dev` |
+| Deep links | `rpforge://` | `rpforge-dev://` (its uninstaller removes only that key) |
+| Electron profile | `%APPDATA%\React Portal Forge` | `%APPDATA%\React Portal Forge Dev` |
+| rpf home | `~/.rpforge` | `~/.rpforge-dev` (its own Forge lock, port, chats, profiles; `RPFORGE_HOME` still overrides) |
+| Updates | GitHub releases of this repo | none: no feed is built in, and the updater is off |
+
+So you can install a local build, try it on your instances and uninstall it, all while the official app keeps
+running. To give the dev copy your instance profiles and credentials once, run `pnpm rpf-dev:seed` at the workspace
+root: it copies `config.json` and `credentials.enc` from `~/.rpforge` into `~/.rpforge-dev`, reading the official home
+only (the credential key is in the OS keyring, shared by both homes, so the copy decrypts as is).
+
+- `pnpm dist` (or `pnpm desktop:dist-dev` at the workspace root) builds the dev installer:
+  `release/React-Portal-Forge-Dev-<version>-x64.exe`. Install it like any installer; uninstall it from Settings ›
+  Apps or with `Uninstall React Portal Forge Dev.exe`.
+- `pnpm dev` / `pnpm start` run the unpacked app as the dev copy too (`FORGE_DESKTOP_IDENTITY=release` runs it as the
+  official one, against `~/.rpforge`: only when you mean it).
+- `--release-identity` (or `--identity release`) builds the official app locally; CI builds (`CI` set) default to it.
+  `--signed` refuses anything but the official identity, and the release workflow checks the result with
+  `scripts/check-identity.ts --expect release` before uploading anything.
+
 - **Imports.** This repository's own code is imported through the `#src/*` alias (package.json
   `"imports": { "#src/*": "./src/*" }` plus the matching tsconfig `paths`), never through `../` chains. Other packages
   are imported by name, e.g. `@quixomatic/rpf-core/forge-lock.ts`.
@@ -96,15 +125,18 @@ Scripts:
 | `pnpm build` | Builds the main process and preload into `dist-electron/` |
 | `pnpm dev` | Builds, then starts the unpacked app |
 | `pnpm start` | Starts the unpacked app from `dist-electron/` |
-| `pnpm dist` | This OS's installer (Windows: NSIS `.exe`; macOS: DMG and zip) in `release/`. Never publishes |
+| `pnpm dist` | This OS's installer (Windows: NSIS `.exe`; macOS: DMG and zip) in `release/`: the dev copy unless `CI` is set or `--release-identity` is passed. Never publishes |
 | `pnpm test` | Backend, unit, updater and startup tests |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm mock-update-server` | A local update feed for testing updates |
 | `pnpm icons` | Renders the app icons |
 
 `bun run scripts/build-desktop-artifact.ts` takes `--platform win|mac|linux`, `--arch`, `--target` (`nsis`, `dmg`,
-`AppImage`, `dir`), `--skip-build`, `--version <x.y.z>`, `--output-dir <dir>` and `--test-identity` (a side-by-side
-"React Portal Forge Test" build that never touches an installed copy), and `--signed` (CI only: see below).
+`AppImage`, `dir`), `--skip-build`, `--version <x.y.z>`, `--output-dir <dir>`, `--identity release|dev|test` (default:
+`dev` locally, `release` in CI; `--release-identity` and `--test-identity` are shorthands; the test identity is the
+updater tests' side-by-side "React Portal Forge Test" build), and `--signed` (CI only: see below). Every build writes
+`build-identity.json` beside its artifacts; `bun run scripts/check-identity.ts --expect <identity> [--dir <dir>]`
+checks it.
 
 Releases come from CI (`.github/workflows/release.yml`). Pushing a version tag (`v1.2.3`, matching `package.json`)
 builds the Windows and macOS installers, signs them, merges the update feed (`latest*.yml`, checked against the signed

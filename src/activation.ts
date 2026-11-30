@@ -18,16 +18,17 @@ export type DeepLink = { kind: 'open'; dir: string } | { kind: 'focus'; path?: s
 /**
  * Parses a link of this app's scheme.
  * @param raw the URL
+ * @param scheme the copy's scheme (`rpforge`, or `rpforge-dev` for the dev copy; identity.ts)
  * @returns the request, or null for anything else (other schemes, unknown actions, relative folders)
  */
-export function parseDeepLink(raw: string): DeepLink | null {
+export function parseDeepLink(raw: string, scheme: string = APP_IDENTITY.scheme): DeepLink | null {
     let url: URL;
     try {
         url = new URL(raw);
     } catch {
         return null;
     }
-    if (url.protocol !== `${APP_IDENTITY.scheme}:`) return null;
+    if (url.protocol !== `${scheme}:`) return null;
     // `rpforge://open?dir=` puts the action in the host; `rpforge:open?dir=` in the path. Accept both.
     const action = (url.host || url.pathname.replace(/^\/+/, '')).replace(/\/+$/, '').toLowerCase();
     if (action === 'open') {
@@ -48,10 +49,11 @@ export function parseDeepLink(raw: string): DeepLink | null {
  * Finds a link in a launch's arguments (Windows and Linux pass it as an argument; Chromium may add its own flags
  * around it).
  * @param argv the arguments
+ * @param scheme the copy's scheme
  * @returns the first argument of this app's scheme
  */
-export function findDeepLinkArg(argv: readonly string[]): string | undefined {
-    const prefix = `${APP_IDENTITY.scheme}:`;
+export function findDeepLinkArg(argv: readonly string[], scheme: string = APP_IDENTITY.scheme): string | undefined {
+    const prefix = `${scheme}:`;
     return argv.find((a) => a.toLowerCase().startsWith(prefix));
 }
 
@@ -60,13 +62,16 @@ export class DeepLinkQueue {
     private pending: DeepLink[] = [];
     private handler: ((link: DeepLink) => void) | null = null;
 
+    /** @param scheme the copy's scheme: links of any other (the official app's, for the dev copy) are not ours */
+    constructor(private readonly scheme: string = APP_IDENTITY.scheme) {}
+
     /**
      * Adds a raw link; ignored when it isn't one of ours.
      * @param raw the URL
      * @returns whether it was a link of this app
      */
     push(raw: string): boolean {
-        const link = parseDeepLink(raw);
+        const link = parseDeepLink(raw, this.scheme);
         if (!link) return false;
         if (this.handler) this.handler(link);
         else this.pending.push(link);

@@ -23,6 +23,7 @@ import { IPC } from './channels.ts';
 import { APP_IDENTITY, RELEASES_URL } from './config.ts';
 import { runProbe } from './dev-probe.ts';
 import { resolveLayout } from './environment.ts';
+import { badgeCss, identityHome, IDENTITY_PACKAGE_FIELD, resolveIdentity } from './identity.ts';
 import { openDesktopLog } from './logs.ts';
 import { buildMenuTemplate, nextZoomLevel } from './menu.ts';
 import { errorPage, loadingPage, windowTitle } from './pages.ts';
@@ -55,25 +56,56 @@ import {
  */
 
 /**
+ * Which copy this is (identity.ts): the official app, the dev copy (local builds and unpackaged runs) or the updater
+ * tests' copy. A packaged build's identity is fixed in its package.json; it names the window, the profile folder, the
+ * deep-link scheme, the rpf home and whether the app updates itself.
+ */
+const IDENTITY = resolveIdentity({
+    packaged: app.isPackaged,
+    packageField: app.isPackaged ? readAppPackageField(IDENTITY_PACKAGE_FIELD) : undefined,
+    env: process.env,
+});
+
+/**
+ * A field of the app's own package.json (inside app.asar when packaged).
+ * @param field the field name
+ * @returns its value, or undefined when the file can't be read
+ */
+function readAppPackageField(field: string): unknown {
+    try {
+        return JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8'))[field];
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The installed copy's product name: the packaged package.json's (a side-by-side build has its own, so its profile and
+ * files never mix with an installed app's); the identity's when unpackaged ("React Portal Forge Dev" by default).
+ */
+const PRODUCT_NAME = app.isPackaged ? app.getName() : IDENTITY.productName;
+/**
  * After an update the installer starts the new version with the shell's environment: the settings this app was
  * started with (another rpf home, a test profile) come back from the file the old version left (updates/relaunch-env.ts).
  * First, so everything below sees them.
  */
-/**
- * The installed copy's product name: the packaged package.json's (a side-by-side test build has its own, so its profile
- * and files never mix with an installed app's); the release name when unpackaged.
- */
-const PRODUCT_NAME = app.isPackaged ? app.getName() : APP_IDENTITY.productName;
 const RELAUNCH_ENV_FILE = join(app.getPath('appData'), PRODUCT_NAME, 'update-relaunch-env.json');
 Object.assign(process.env, takeRelaunchEnv(RELAUNCH_ENV_FILE, process.argv, process.env));
 
-/** The rpf home shared with npm rpf (RPFORGE_HOME overrides, as everywhere in rpf). */
-const HOME = process.env.RPFORGE_HOME || join(homedir(), '.rpforge');
+/** The rpf home: the identity's (~/.rpforge, or ~/.rpforge-dev for the dev copy); RPFORGE_HOME overrides, as in rpf. */
+const HOME = identityHome(IDENTITY, process.env, homedir());
 
-// Tests and side-by-side runs can keep Electron's own profile (window state, caches) out of the user's AppData.
-if (process.env.FORGE_DESKTOP_USER_DATA) app.setPath('userData', resolve(process.env.FORGE_DESKTOP_USER_DATA));
+// Electron's own profile (window state, caches) is the copy's: <appData>/<product name>, the same folder Electron picks
+// for a packaged app, set explicitly so an unpackaged dev run never lands in the official app's. Tests and side-by-side
+// runs can move it with FORGE_DESKTOP_USER_DATA.
+app.setPath(
+    'userData',
+    process.env.FORGE_DESKTOP_USER_DATA
+        ? resolve(process.env.FORGE_DESKTOP_USER_DATA)
+        : join(app.getPath('appData'), PRODUCT_NAME)
+);
 app.setName(PRODUCT_NAME);
-if (process.platform === 'win32') app.setAppUserModelId(APP_IDENTITY.appId);
+if (process.platform === 'win32') app.setAppUserModelId(IDENTITY.appId);
 
 const log = openDesktopLog(join(HOME, 'logs'), !app.isPackaged);
 process.on('uncaughtException', (e) => log.write(`main: uncaught ${e.stack || e}`));
@@ -99,6 +131,9 @@ const RPF_VERSION = (() => {
     }
 })();
 
+/** The version as About shows it: "1.0.0", or "1.0.0 (dev)" for a copy with a badge. The updater uses the real one. */
+const APP_VERSION_LABEL = IDENTITY.badge ? `${app.getVersion()} (${IDENTITY.badge.toLowerCase()})` : app.getVersion();
+
 let win: BrowserWindow | null = null;
 let backend: BackendManager | null = null;
 let current: ReadyInfo | null = null;
@@ -109,8 +144,8 @@ let updates: UpdateService | null = null;
 let lastFailure = '';
 
 /** Links that arrive before the server is ready wait here (macOS sends the launch link before `ready`). */
-const deepLinks = new DeepLinkQueue();
-const launchLink = findDeepLinkArg(process.argv);
+const deepLinks = new DeepLinkQueue(IDENTITY.scheme);
+const launchLink = findDeepLinkArg(process.argv, IDENTITY.scheme);
 if (launchLink) deepLinks.push(launchLink);
 app.on('open-url', (e, url) => {
     if (deepLinks.push(url)) e.preventDefault();
@@ -141,7 +176,7 @@ function createWindow(): BrowserWindow {
         ...bounds,
         minWidth: MIN_WINDOW_SIZE.width,
         minHeight: MIN_WINDOW_SIZE.height,
-        title: APP_IDENTITY.productName,
+        title: IDENTITY.productName,
         show: false,
         autoHideMenuBar: true,
         ...(process.platform === 'darwin' ? { disableAutoHideCursor: true } : {}),
@@ -192,8 +227,14 @@ function createWindow(): BrowserWindow {
     // The page titles itself for a browser tab ("rpf forge · <project>"); the window says the app's name instead.
     w.on('page-title-updated', (e, title) => {
         e.preventDefault();
-        w.setTitle(windowTitle(title));
+        w.setTitle(windowTitle(title, IDENTITY.productName));
     });
+    // A copy that isn't the official app wears its badge on every page (Forge's and the app's own), so a dev window is
+    // never mistaken for the real one. CSS only: nothing runs in the page.
+    if (IDENTITY.badge)
+        w.webContents.on('dom-ready', () => {
+            if (!w.isDestroyed()) void w.webContents.insertCSS(badgeCss(IDENTITY.badge)).catch(() => undefined);
+        });
     w.on('closed', () => {
         if (win === w) win = null;
     });
@@ -333,7 +374,7 @@ async function handleDeepLink(link: DeepLink): Promise<void> {
         focusWindow();
         await dialog.showMessageBox({
             type: 'error',
-            title: APP_IDENTITY.productName,
+            title: IDENTITY.productName,
             message: "Forge couldn't open that folder.",
             detail: `${link.dir}\n\n${(e as Error).message}`,
         });
@@ -341,19 +382,19 @@ async function handleDeepLink(link: DeepLink): Promise<void> {
 }
 
 /**
- * Registers `rpforge://` with the OS for this app. The installed app does (macOS also has it in Info.plist) unless
+ * Registers this copy's scheme with the OS (`rpforge://`; the dev copy's is `rpforge-dev://`, so it can never take the
+ * official app's links). The installed app does (macOS also has it in Info.plist) unless
  * FORGE_DESKTOP_REGISTER_PROTOCOL=0 (a side-by-side test install must not take the scheme from the user's app); an
  * unpackaged run only with FORGE_DESKTOP_REGISTER_PROTOCOL=1, so dev runs never take the scheme from an installed copy.
  */
 function registerProtocol(): void {
     try {
         if (app.isPackaged) {
-            if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL !== '0')
-                app.setAsDefaultProtocolClient(APP_IDENTITY.scheme);
+            if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL !== '0') app.setAsDefaultProtocolClient(IDENTITY.scheme);
         } else if (process.env.FORGE_DESKTOP_REGISTER_PROTOCOL === '1')
-            app.setAsDefaultProtocolClient(APP_IDENTITY.scheme, process.execPath, [resolve(__dirname, '..')]);
+            app.setAsDefaultProtocolClient(IDENTITY.scheme, process.execPath, [resolve(__dirname, '..')]);
     } catch (e) {
-        log.write(`deep links: couldn't register ${APP_IDENTITY.scheme}:// (${(e as Error).message})`);
+        log.write(`deep links: couldn't register ${IDENTITY.scheme}:// (${(e as Error).message})`);
     }
 }
 
@@ -361,7 +402,7 @@ function registerProtocol(): void {
 
 /** Installs the application menu (menu.ts). */
 function installMenu(): void {
-    const template = buildMenuTemplate(process.platform, APP_IDENTITY.productName, {
+    const template = buildMenuTemplate(process.platform, IDENTITY.productName, {
         openSettings: () => {
             focusWindow();
             if (forgeShown()) win!.webContents.send(IPC.menuAction, 'open-settings');
@@ -389,8 +430,8 @@ function installMenu(): void {
     });
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
     app.setAboutPanelOptions({
-        applicationName: APP_IDENTITY.productName,
-        applicationVersion: app.getVersion(),
+        applicationName: IDENTITY.productName,
+        applicationVersion: APP_VERSION_LABEL,
         version: RPF_VERSION ? `rpf ${RPF_VERSION}` : '',
         copyright: APP_IDENTITY.author,
     });
@@ -449,6 +490,8 @@ function setupUpdates(): void {
         config: {
             appImagePath: process.env.APPIMAGE?.trim() || undefined,
             disableAutoUpdate: envFlag(process.env.FORGE_DESKTOP_DISABLE_AUTO_UPDATE),
+            // The dev copy never updates (it has no feed either): a new local build replaces it.
+            identityWithoutUpdates: IDENTITY.updates ? undefined : IDENTITY.productName,
             mockUpdates: envFlag(process.env.FORGE_DESKTOP_MOCK_UPDATES),
             mockUpdateServerPort: port > 0 && port < 65536 ? port : 3000,
         },
@@ -488,7 +531,7 @@ function setupUpdates(): void {
 /** Help › Check for Updates... (the reference app's checkForUpdatesFromMenu): checks, then answers in a dialog. */
 async function checkForUpdatesFromMenu(): Promise<void> {
     if (!updates) return;
-    const name = APP_IDENTITY.productName;
+    const name = IDENTITY.productName;
     const disabledReason = updates.disabledReason();
     if (disabledReason !== null) {
         log.write(`updater: manual update check requested, but updates are disabled (${disabledReason})`);
@@ -577,7 +620,7 @@ async function resolveExisting(holder: ForgeLock | ConflictHolder): Promise<Exis
     if (holder.kind === 'desktop') {
         await dialog.showMessageBox({
             type: 'info',
-            title: APP_IDENTITY.productName,
+            title: IDENTITY.productName,
             message: 'Forge is already running in another copy of the app.',
             detail: `It uses the same projects and chats (${HOME}): ${describeHolder(holder as ForgeLock)}.`,
         });
@@ -590,7 +633,7 @@ async function resolveExisting(holder: ForgeLock | ConflictHolder): Promise<Exis
             ? { response: preset }
             : await dialog.showMessageBox({
                   type: 'question',
-                  title: APP_IDENTITY.productName,
+                  title: IDENTITY.productName,
                   message: 'Forge is already running in your browser.',
                   detail:
                       `${describeHolder(holder as ForgeLock)} uses the same projects and chats, and only one Forge can write ` +
@@ -608,7 +651,7 @@ async function resolveExisting(holder: ForgeLock | ConflictHolder): Promise<Exis
             log.write(`hand-off: the browser Forge refused to stop: ${(e as Error).message}`);
             await dialog.showMessageBox({
                 type: 'error',
-                title: APP_IDENTITY.productName,
+                title: IDENTITY.productName,
                 message: "The browser Forge didn't stop.",
                 detail: `${(e as Error).message}\n\nStop it in its terminal (Ctrl+C), then open the app again.`,
             });
@@ -635,8 +678,9 @@ async function resolveExisting(holder: ForgeLock | ConflictHolder): Promise<Exis
 /** Starts the app: the existing-Forge check, the window, the shell environment, the server. */
 async function boot(): Promise<void> {
     log.write(
-        `${APP_IDENTITY.productName} ${app.getVersion()} starting (Electron ${process.versions.electron}, Node ${process.versions.node}, ` +
-            `rpf ${RPF_VERSION || '?'} at ${layout.rpfRoot}, ${app.isPackaged ? 'packaged' : 'unpackaged'})`
+        `${IDENTITY.productName} ${app.getVersion()} starting (Electron ${process.versions.electron}, Node ${process.versions.node}, ` +
+            `rpf ${RPF_VERSION || '?'} at ${layout.rpfRoot}, ${app.isPackaged ? 'packaged' : 'unpackaged'}, ` +
+            `${IDENTITY.kind} identity ${IDENTITY.appId}, rpf home ${HOME})`
     );
     installMenu();
     registerProtocol();
@@ -671,9 +715,13 @@ async function boot(): Promise<void> {
         env: {
             ...shellEnv.env,
             RPFORGE_HOME: HOME,
+            // rpf's own dev identity (no npm self-update, the dev home for anything that ignores RPFORGE_HOME); unset
+            // for the official app even when the user's shell has it.
+            RPFORGE_IDENTITY: IDENTITY.kind === 'dev' ? 'dev' : undefined,
             ...(layout.esbuildBinary ? { ESBUILD_BINARY_PATH: layout.esbuildBinary } : {}),
         },
-        bootstrap: { appVersion: app.getVersion() },
+        // Forge's Settings › About shows this (with the copy's badge); the updater keeps the real version.
+        bootstrap: { appVersion: APP_VERSION_LABEL },
         onOutput: (line, stream) => log.write(`[server ${stream}] ${line}`),
     });
     backend.on('ready', (info: ReadyInfo) => {
@@ -758,7 +806,7 @@ if (!app.requestSingleInstanceLock()) {
 } else {
     // A second launch of the app focuses this one; on Windows and Linux its deep link arrives here.
     app.on('second-instance', (_e, argv) => {
-        const link = findDeepLinkArg(argv);
+        const link = findDeepLinkArg(argv, IDENTITY.scheme);
         focusWindow();
         if (link) deepLinks.push(link);
     });

@@ -18,7 +18,7 @@
  *   bun run dist                                   this OS's installer (Windows: NSIS .exe; macOS: DMG + zip)
  *   bun run scripts/build-desktop-artifact.ts --platform win --arch x64 --target nsis|dir
  *       [--skip-build] [--keep-stage] [--output-dir <dir>] [--version <x.y.z>] [--signed] [--layout sidecar|merged]
- *       [--test-identity]
+ *       [--identity release|dev|test] [--release-identity] [--test-identity]
  *
  * --layout merged stages the macOS/Linux layout on Windows (a `dir` build checks it without a Mac). Signing (D4) is
  * used only with --signed and the CI's credentials: on Windows, Azure Artifact Signing (AZURE_SIGNING_* variables, an
@@ -27,10 +27,17 @@
  * writes latest*.yml and the blockmap after it signs the installer, so the feed's hashes are the signed file's. This
  * script never publishes.
  *
+ * The identity (src/identity.ts) decides what the build installs as. Local builds default to the dev copy ("React Portal
+ * Forge Dev", app id com.turboforge.rpf.dev, scheme rpforge-dev://, rpf home ~/.rpforge-dev, no update feed); CI builds
+ * (CI set) default to the official app. --identity / --release-identity / --test-identity choose explicitly. A signed
+ * build must be the official identity, and the release workflow checks the result with scripts/check-identity.ts
+ * (the build writes build-identity.json beside the artifacts).
+ *
  * --test-identity builds a side-by-side copy ("React Portal Forge Test", app id com.turboforge.rpf.test, its own
  * executable, install folder, uninstall entry and updater cache): installing, updating and uninstalling it never
  * touches an installed React Portal Forge (the installer closes running copies of its own executable, and replaces the
- * install registered under its app id). The updater tests use it.
+ * install registered under its app id). The updater tests use it. The dev copy is side by side the same way, and has
+ * its own scheme, rpf home and Electron profile as well.
  */
 import { createPackageWithOptions, getRawHeader, statFile } from '@electron/asar';
 import { spawnSync } from 'node:child_process';
@@ -49,6 +56,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { APP_IDENTITY, WINDOWS_PUBLISHER_NAMES } from '#src/config.ts';
+import { buildIdentityKind, IDENTITIES, IDENTITY_PACKAGE_FIELD, type DesktopIdentity } from '#src/identity.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 /**
@@ -65,6 +73,9 @@ const FORGE = pkgDir('@quixomatic/rpf-forge');
 
 export type Platform = 'win' | 'mac' | 'linux';
 export type Arch = 'x64' | 'arm64';
+
+/** The record of the last build's identity, written beside the artifacts. */
+export const BUILD_IDENTITY_FILE = 'build-identity.json';
 
 /** The sidecar archive's name in resources/ (Windows). */
 export const RPF_SIDECAR = 'rpf.asar';
@@ -99,32 +110,35 @@ export function macExclusions(arch: Arch): string[] {
     return [`!**/node_modules/**/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`];
 }
 
-/** What names an installed copy: the product name, app id and executable name. */
-export interface BuildIdentity {
-    productName: string;
-    appId: string;
-    executableName: string;
-}
+/** What names an installed copy (src/identity.ts). */
+export type BuildIdentity = DesktopIdentity;
 
 /** The released app's identity. */
-export const RELEASE_IDENTITY: BuildIdentity = {
-    productName: APP_IDENTITY.productName,
-    appId: APP_IDENTITY.appId,
-    executableName: APP_IDENTITY.executableName,
-};
-
+export const RELEASE_IDENTITY: BuildIdentity = IDENTITIES.release;
 /** The side-by-side test copy's identity (--test-identity). */
-export const TEST_IDENTITY: BuildIdentity = {
-    productName: `${APP_IDENTITY.productName} Test`,
-    appId: `${APP_IDENTITY.appId}.test`,
-    executableName: `${APP_IDENTITY.executableName}-test`,
-};
+export const TEST_IDENTITY: BuildIdentity = IDENTITIES.test;
+/** The local dev copy's identity (the default outside CI). */
+export const DEV_IDENTITY: BuildIdentity = IDENTITIES.dev;
 
 /**
  * The artifact name stem (no spaces: GitHub release assets and update feeds).
  * @param identity the build's identity
  */
-const artifactStem = (identity: BuildIdentity) => identity.productName.replace(/\s+/g, '-');
+export const artifactStem = (identity: BuildIdentity) => identity.productName.replace(/\s+/g, '-');
+
+/**
+ * The NSIS include for a build: our installer.nsh with the identity's scheme defined first, so the uninstaller cleans up
+ * only this copy's deep-link registration (the dev copy's `rpforge-dev`, never the official app's `rpforge`).
+ * @param source installer.nsh's text
+ * @param identity the build's identity
+ * @returns the staged include's text
+ */
+export function installerInclude(source: string, identity: BuildIdentity): string {
+    if (!/^[a-z][a-z0-9+.-]*$/.test(identity.scheme)) throw new Error(`Not a URL scheme: ${identity.scheme}`);
+    // Guarded like the file's own default, in case the template includes it more than once in one compile.
+    const define = `!ifndef FORGE_SCHEME\n  !define FORGE_SCHEME "${identity.scheme}"\n!endif`;
+    return `; Staged by scripts/build-desktop-artifact.ts for ${identity.productName}.\n${define}\n\n${source}`;
+}
 
 /**
  * The electron-builder configuration (the reference app's createBuildConfig, for Forge's needs).
@@ -178,22 +192,25 @@ export function createBuildConfig(
                   ],
               }
             : {}),
-        protocols: [{ name: identity.productName, schemes: [APP_IDENTITY.scheme] }],
+        protocols: [{ name: identity.productName, schemes: [identity.scheme] }],
         // The update feed (D5): the public releases-only repo. Writes app-update.yml and latest*.yml; never uploads
-        // from here (--publish never).
-        publish: [
-            {
-                provider: 'github',
-                owner: APP_IDENTITY.releases.owner,
-                repo: APP_IDENTITY.releases.repo,
-                releaseType: 'release',
-                // A signed Windows build: electron-updater installs an update only when the new installer's Authenticode
-                // signer is one of these (app-update.yml `publisherName`). Every name the app is or will be signed by is
-                // listed from the first release, so moving to the next identity doesn't break installed copies. Unsigned
-                // builds list none (verification is skipped).
-                ...(signed && platform === 'win' ? { publisherName: [...WINDOWS_PUBLISHER_NAMES] } : {}),
-            },
-        ],
+        // from here (--publish never). The dev copy has none (null, so electron-builder doesn't guess one from a
+        // repository either): no app-update.yml, no latest*.yml, nothing it could update from.
+        publish: !identity.updates
+            ? null
+            : [
+                  {
+                      provider: 'github',
+                      owner: APP_IDENTITY.releases.owner,
+                      repo: APP_IDENTITY.releases.repo,
+                      releaseType: 'release',
+                      // A signed Windows build: electron-updater installs an update only when the new installer's Authenticode
+                      // signer is one of these (app-update.yml `publisherName`). Every name the app is or will be signed by is
+                      // listed from the first release, so moving to the next identity doesn't break installed copies. Unsigned
+                      // builds list none (verification is skipped).
+                      ...(signed && platform === 'win' ? { publisherName: [...WINDOWS_PUBLISHER_NAMES] } : {}),
+                  },
+              ],
     };
     if (platform === 'mac') {
         config.mac = {
@@ -519,6 +536,8 @@ async function main(): Promise<void> {
             signed: { type: 'boolean' },
             layout: { type: 'string' },
             'test-identity': { type: 'boolean' },
+            'release-identity': { type: 'boolean' },
+            identity: { type: 'string' },
         },
     });
     const host: Platform = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : 'linux';
@@ -527,7 +546,18 @@ async function main(): Promise<void> {
     const target = values.target || (platform === 'win' ? 'nsis' : platform === 'mac' ? 'dmg' : 'AppImage');
     const layout = (values.layout || (platform === 'win' ? 'sidecar' : 'merged')) as 'sidecar' | 'merged';
     const signed = !!values.signed;
-    const identity = values['test-identity'] ? TEST_IDENTITY : RELEASE_IDENTITY;
+    const identity =
+        IDENTITIES[
+            buildIdentityKind({
+                identity: values.identity,
+                releaseIdentity: values['release-identity'],
+                testIdentity: values['test-identity'],
+                env: process.env,
+            })
+        ];
+    // Only the official app is ever signed: a signed dev or test build would pass for a release.
+    if (signed && identity.kind !== 'release')
+        throw new Error(`--signed builds only the official identity (this build is ${identity.productName}).`);
     const desktopPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
     const rpfPkg = JSON.parse(readFileSync(join(RPF, 'package.json'), 'utf8'));
     const version = values.version || desktopPkg.version;
@@ -568,6 +598,10 @@ async function main(): Promise<void> {
         filter: (src) => !src.endsWith('.map'),
     });
     cpSync(join(ROOT, 'resources'), join(app, 'resources'), { recursive: true });
+    writeFileSync(
+        join(app, 'resources', 'installer.nsh'),
+        installerInclude(readFileSync(join(ROOT, 'resources', 'installer.nsh'), 'utf8'), identity)
+    );
 
     let dependencies: Record<string, string> = {};
     if (layout === 'sidecar') {
@@ -605,6 +639,8 @@ async function main(): Promise<void> {
         main: 'dist-electron/main.cjs',
         // For logs and About: which rpf this build bundles.
         rpfVersion: rpfPkg.version,
+        // Which copy this is (src/identity.ts resolveIdentity reads it at start).
+        [IDENTITY_PACKAGE_FIELD]: identity.kind,
         build: createBuildConfig(platform, target, version, signed, arch, layout, identity),
         dependencies,
         devDependencies: { electron: desktopPkg.devDependencies.electron },
@@ -625,6 +661,8 @@ async function main(): Promise<void> {
         TEMP: join(work, 'tmp'),
         TMPDIR: join(work, 'tmp'),
         ELECTRON_BUILDER_CACHE: process.env.ELECTRON_BUILDER_CACHE || join(work, 'cache'),
+        // The Electron zip electron-builder downloads (else %LOCALAPPDATA%\electron\Cache) stays here too.
+        ELECTRON_CACHE: process.env.ELECTRON_CACHE || join(work, 'cache', 'electron'),
     };
     for (const [k, v] of Object.entries(env)) if (v === '') delete env[k];
     if (platform === 'win') {
@@ -694,6 +732,19 @@ async function main(): Promise<void> {
         cpSync(from, to, { recursive: true });
         copied.push(to);
     }
+
+    // What this build is, for scripts/check-identity.ts (the release workflow refuses anything but the official app).
+    const record = {
+        kind: identity.kind,
+        productName: identity.productName,
+        appId: identity.appId,
+        scheme: identity.scheme,
+        version,
+        platform,
+        arch,
+        artifacts: copied.map((p) => relative(outputDir, p)),
+    };
+    writeFileSync(join(outputDir, BUILD_IDENTITY_FILE), JSON.stringify(record, null, 4) + '\n');
 
     console.log('\n[desktop-artifact] Size report');
     for (const p of copied) console.log(`  ${relative(outputDir, p).padEnd(48)} ${mb(sizeOf(p))}`);

@@ -11,10 +11,11 @@ import { APP_IDENTITY } from './config.ts';
  * The window title for a page title: Forge titles its pages for a browser tab ("rpf forge · <project>"); the app's
  * window shows its own name there instead.
  * @param title the page's title
+ * @param productName the copy's name ("React Portal Forge", "React Portal Forge Dev"; identity.ts)
  */
-export function windowTitle(title: string): string {
+export function windowTitle(title: string, productName: string = APP_IDENTITY.productName): string {
     const rest = title.replace(/^\s*rpf forge\s*(·\s*)?/i, '').trim();
-    return rest && rest !== 'Forge' ? `${APP_IDENTITY.productName} · ${rest}` : APP_IDENTITY.productName;
+    return rest && rest !== 'Forge' ? `${productName} · ${rest}` : productName;
 }
 
 /**

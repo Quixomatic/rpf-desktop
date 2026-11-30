@@ -1,6 +1,12 @@
 ; React Portal Forge: our additions to electron-builder's NSIS installer, pulled in through the `nsis.include` build
 ; option. The macros named custom* are hooks the template inserts when they are defined.
 
+; The deep-link scheme this copy registers: the build stages this file with FORGE_SCHEME defined first (rpforge for the
+; official app, rpforge-dev for the dev copy; scripts/build-desktop-artifact.ts installerInclude).
+!ifndef FORGE_SCHEME
+  !define FORGE_SCHEME "rpforge"
+!endif
+
 !ifndef BUILD_UNINSTALLER
   ; 1 once the installer found the app running (and is about to close it); read again in customInstall.
   Var forgeClosedRunningApp
@@ -41,17 +47,17 @@
   ${EndIf}
 !macroend
 
-; The app registers rpforge:// for the current user on start (app.setAsDefaultProtocolClient writes
-; HKCU\Software\Classes\rpforge, command `"<exe>" "%1"`). A real uninstall removes it, so the scheme doesn't point at
+; The app registers its scheme (FORGE_SCHEME: rpforge://, or rpforge-dev:// for the dev copy) for the current user on
+; start (app.setAsDefaultProtocolClient writes HKCU\Software\Classes\<scheme>, command `"<exe>" "%1"`). A real uninstall removes it, so the scheme doesn't point at
 ; a deleted exe; an update also runs the old uninstaller, and then the key stays. A later install registers it again
 ; on first start. Only this install's registration is removed: another copy of the app (the main install while a
 ; test copy is uninstalled, or the other way round) may own the scheme, and its links must keep working.
 ; (NSIS string comparison ignores case, as Windows paths do.)
 !macro customUnInstall
   ${IfNot} ${isUpdated}
-    ReadRegStr $0 HKCU "Software\Classes\rpforge\shell\open\command" ""
+    ReadRegStr $0 HKCU "Software\Classes\${FORGE_SCHEME}\shell\open\command" ""
     ${If} $0 == '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" "%1"'
-      DeleteRegKey HKCU "Software\Classes\rpforge"
+      DeleteRegKey HKCU "Software\Classes\${FORGE_SCHEME}"
     ${EndIf}
   ${EndIf}
 !macroend

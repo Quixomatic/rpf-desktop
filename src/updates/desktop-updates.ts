@@ -92,6 +92,8 @@ export interface UpdateServiceOptions {
         appImagePath?: string;
         /** FORGE_DESKTOP_DISABLE_AUTO_UPDATE. */
         disableAutoUpdate: boolean;
+        /** The product name of a copy that never updates (the dev copy, identity.ts); undefined for the others. */
+        identityWithoutUpdates?: string;
         /** FORGE_DESKTOP_MOCK_UPDATES: read the feed from http://localhost:<port> instead (tests). */
         mockUpdates: boolean;
         /** FORGE_DESKTOP_MOCK_UPDATE_SERVER_PORT. */
@@ -208,7 +210,12 @@ export function whyUpdatesAreOff(build: {
     platform: NodeJS.Platform;
     appImagePath?: string | undefined;
     debPackage: boolean;
+    /** The product name of a copy that never updates (the dev copy). */
+    identityWithoutUpdates?: string | undefined;
 }): string | null {
+    // First: a mock feed or the environment must not turn a dev copy into one that installs releases over itself.
+    if (build.identityWithoutUpdates)
+        return `${build.identityWithoutUpdates} is a local build and never updates itself: build and install a new one from the workspace.`;
     if (!build.hasFeed) return 'This build has no update feed configured, so it cannot update itself.';
     if (!build.installed) return 'Development runs do not update themselves; only installed builds do.';
     if (build.turnedOffByEnv) return 'Updates are turned off by FORGE_DESKTOP_DISABLE_AUTO_UPDATE.';
@@ -409,6 +416,7 @@ export class UpdateService {
             platform: this.o.environment.platform,
             appImagePath: this.o.config.appImagePath,
             debPackage: this.debInstall,
+            identityWithoutUpdates: this.o.config.identityWithoutUpdates,
         });
     }
 

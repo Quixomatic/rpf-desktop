@@ -185,7 +185,14 @@ jobs:
           if [ "${{ matrix.platform }}" = win ] && [ "$WIN_SIGN_AVAILABLE" = true ]; then signed='--signed'; fi
           if [ "${{ matrix.platform }}" = mac ] && [ "$MAC_SIGN_AVAILABLE" = true ]; then signed='--signed'; fi
           echo "Building ${{ matrix.platform }}-${{ matrix.arch }} ${signed:-(unsigned)}"
-          bun run scripts/build-desktop-artifact.ts --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} $signed
+          bun run scripts/build-desktop-artifact.ts --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --release-identity $signed
+
+      # Releases ship only the official app ("React Portal Forge", com.turboforge.rpf, rpforge://): never the dev copy
+      # local builds default to, or the updater tests' copy.
+      - name: Check the build is the official app
+        working-directory: rpf-desktop
+        shell: bash
+        run: bun run scripts/check-identity.ts --expect release --dir release
 
       - name: Check the installer's signature (Windows)
         if: matrix.platform == 'win' && env.WIN_SIGN_AVAILABLE == 'true'
