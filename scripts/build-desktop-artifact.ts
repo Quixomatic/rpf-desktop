@@ -21,7 +21,11 @@
  *       [--test-identity]
  *
  * --layout merged stages the macOS/Linux layout on Windows (a `dir` build checks it without a Mac). Signing (D4) is
- * configured but only used with --signed and the CI's secrets; this script never publishes.
+ * used only with --signed and the CI's credentials: on Windows, Azure Artifact Signing (AZURE_SIGNING_* variables, an
+ * Azure CLI login) signs the sidecar's native files here and the app and installer through electron-builder, then
+ * every code file is checked; on macOS, Developer ID (CSC_LINK) and notarization (APPLE_API_KEY*). electron-builder
+ * writes latest*.yml and the blockmap after it signs the installer, so the feed's hashes are the signed file's. This
+ * script never publishes.
  *
  * --test-identity builds a side-by-side copy ("React Portal Forge Test", app id com.turboforge.rpf.test, its own
  * executable, install folder, uninstall entry and updater cache): installing, updating and uninstalling it never
@@ -282,6 +286,8 @@ export function createBuildConfig(
                 // The identity this build is signed by (one of WINDOWS_PUBLISHER_NAMES); the update check accepts them all.
                 publisherName: process.env.AZURE_SIGNING_PUBLISHER,
             };
+            // A signing failure stops the build instead of shipping an unsigned file.
+            config.forceCodeSigning = true;
         }
         config.win = win;
     }
@@ -307,6 +313,47 @@ function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = 
         console.error(`[desktop-artifact] failed: ${cmd} ${args.join(' ')} (exit ${r.status ?? r.signal})`);
         process.exit(1);
     }
+}
+
+/** Extensions of the Windows files that carry an Authenticode signature (code, not data). */
+const WINDOWS_SIGNABLE = ['.exe', '.dll', '.node'];
+
+/**
+ * Every Windows code file under a folder (exe, dll and node add-ons).
+ * @param dir the folder (missing: none)
+ * @returns absolute paths
+ */
+function windowsCodeFiles(dir: string): string[] {
+    if (!existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) out.push(...windowsCodeFiles(p));
+        else if (WINDOWS_SIGNABLE.some((ext) => e.name.toLowerCase().endsWith(ext))) out.push(p);
+    }
+    return out;
+}
+
+/**
+ * Signs files with Azure Artifact Signing, or checks their signatures, through scripts/sign-windows.ps1 (Windows only;
+ * the account comes from AZURE_SIGNING_* in the environment, credentials from the Azure CLI login in CI).
+ * @param mode `sign` (files a vendor already signed keep that signature) or `verify` (fails the build unless every
+ *     file is validly signed and timestamped, ours by `publisher`)
+ * @param files absolute paths
+ * @param listDir where to write the path list the script reads
+ * @param publisher verify: the expected signer of the files this build signed
+ */
+function signWindowsFiles(mode: 'sign' | 'verify', files: string[], listDir: string, publisher = ''): void {
+    if (!files.length) return;
+    const list = join(listDir, `sign-${mode}-${Date.now()}.txt`);
+    writeFileSync(list, files.join('\n') + '\n');
+    // pwsh where it exists (CI runners), else Windows PowerShell; both run the TrustedSigning module.
+    const ps = spawnSync('pwsh.exe', ['-NoProfile', '-Command', 'exit 0']).status === 0 ? 'pwsh.exe' : 'powershell.exe';
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
+    args.push(join(ROOT, 'scripts', 'sign-windows.ps1'), '-Mode', mode, '-ListFile', list);
+    if (publisher) args.push('-Publisher', publisher);
+    run(ps, args, ROOT);
+    rmSync(list, { force: true });
 }
 
 /**
@@ -529,6 +576,15 @@ async function main(): Promise<void> {
         installProduction(sidecar, platform, arch, false);
         copyForgePackage(join(sidecar, 'node_modules'));
         await packSidecar(sidecar, join(app, 'prod-resources', 'rpf', RPF_SIDECAR));
+        // electron-builder signs only the app's own folder and app.asar.unpacked, so the sidecar's native files
+        // (esbuild.exe, the terminal and keyring add-ons) are signed here, before they're packaged. Smart App Control
+        // checks each one when it loads.
+        if (signed && platform === 'win')
+            signWindowsFiles(
+                'sign',
+                windowsCodeFiles(join(app, 'prod-resources', 'rpf', `${RPF_SIDECAR}.unpacked`)),
+                join(work, 'tmp')
+            );
         console.log(
             `[desktop-artifact] Packed ${RPF_SIDECAR} (${mb(statSync(join(app, 'prod-resources', 'rpf', RPF_SIDECAR)).size)})`
         );
@@ -596,6 +652,18 @@ async function main(): Promise<void> {
     let unpackedList: string[] = [];
     if (platform === 'win' && unpackedDir && layout === 'sidecar')
         unpackedList = validateWindowsPayload(unpackedDir, arch);
+    // A signed build ships nothing unsigned: every code file of the app (sidecar natives included) and the installer.
+    if (signed && platform === 'win') {
+        const installers = readdirSync(dist)
+            .filter((n) => n.toLowerCase().endsWith('.exe'))
+            .map((n) => join(dist, n));
+        signWindowsFiles(
+            'verify',
+            [...(unpackedDir ? windowsCodeFiles(unpackedDir) : []), ...installers],
+            join(work, 'tmp'),
+            process.env.AZURE_SIGNING_PUBLISHER
+        );
+    }
 
     // Copy the artifacts out (installers, blockmaps, update manifests; the unpacked folder for `dir` builds).
     mkdirSync(outputDir, { recursive: true });

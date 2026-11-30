@@ -1,8 +1,9 @@
 /**
  * The desktop app's Electron-free logic: deep links (activation.ts), window state (window-state.ts), shell
  * environment discovery (shell-env.ts, with a stand-in shell), the log's retention (logs.ts), the menu template
- * (menu.ts), the packaged layout (environment.ts), the child's environment (backend.ts mergeEnv), and the
- * electron-builder config (scripts/build-desktop-artifact.ts).
+ * (menu.ts), the packaged layout (environment.ts), the child's environment (backend.ts mergeEnv), the
+ * electron-builder config (scripts/build-desktop-artifact.ts) and the release's update feed merge
+ * (scripts/update-manifests.ts).
  *
  *   bun run test/units.ts
  */
@@ -32,6 +33,7 @@ import {
     writeWindowState,
 } from '#src/window-state.ts';
 import { createBuildConfig, FILE_EXCLUSIONS, TEST_IDENTITY } from '../scripts/build-desktop-artifact.ts';
+import { isManifestName, manifestToYaml, mergeManifests, verifyManifest } from '../scripts/update-manifests.ts';
 import {
     getInitialWindowBackgroundColor,
     getWindowTitleBarOptions,
@@ -397,6 +399,61 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
     );
     const signedWin = createBuildConfig('win', 'nsis', '0.1.0', true, 'x64') as any;
     ok('config (windows, signed): Azure Artifact Signing', !!signedWin.win.azureSignOptions);
+    ok(
+        'config (windows): a signing failure fails a signed build only',
+        signedWin.forceCodeSigning === true && !('forceCodeSigning' in win)
+    );
+}
+
+// ---- update feed (scripts/update-manifests.ts)
+{
+    const arm = {
+        version: '1.2.3',
+        files: [{ url: 'A-1.2.3-arm64.zip', sha512: 'aaa', size: 1 }],
+        path: 'A-1.2.3-arm64.zip',
+        sha512: 'aaa',
+        releaseDate: '2026-01-01T00:00:00.000Z',
+    };
+    const x64 = {
+        version: '1.2.3',
+        files: [{ url: 'A-1.2.3-x64.zip', sha512: 'bbb', size: 2 }],
+        path: 'A-1.2.3-x64.zip',
+        sha512: 'bbb',
+        releaseDate: '2026-01-01T00:05:00.000Z',
+    };
+    const merged = mergeManifests([arm, x64]);
+    ok(
+        'feed: same-platform manifests merge their files, newest date',
+        merged.files.length === 2 && merged.path === arm.path && merged.releaseDate === x64.releaseDate
+    );
+    let threw = false;
+    try {
+        mergeManifests([arm, { ...x64, version: '1.2.4' }]);
+    } catch {
+        threw = true;
+    }
+    ok('feed: different versions never merge', threw);
+    const back = Bun.YAML.parse(manifestToYaml(merged)) as typeof merged;
+    ok(
+        'feed: YAML round trip keeps strings (the date) and numbers',
+        typeof back.releaseDate === 'string' && back.files[1].size === 2 && back.files[0].url === arm.files[0].url
+    );
+    ok(
+        'feed: manifest names',
+        isManifestName('latest.yml') && isManifestName('latest-mac.yml') && !isManifestName('x.yml')
+    );
+    const dir = mkdtempSync(join(tmpdir(), 'rpf-feed-'));
+    writeFileSync(join(dir, 'A.exe'), 'signed');
+    const hash = new Bun.CryptoHasher('sha512').update('signed').digest('base64');
+    ok(
+        'feed: verify accepts matching files',
+        !verifyManifest({ version: '1', files: [{ url: 'A.exe', sha512: hash, size: 6 }] }, dir).length
+    );
+    ok(
+        'feed: verify catches a file changed after hashing',
+        verifyManifest({ version: '1', files: [{ url: 'A.exe', sha512: 'old', size: 6 }] }, dir).length === 1
+    );
+    rmSync(dir, { recursive: true, force: true });
 }
 
 // ---- pages

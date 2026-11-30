@@ -24,12 +24,9 @@ npm or a browser tab. It is not published to npm: installers and the auto-update
 Download the installer for your system from the
 [latest release](https://github.com/Quixomatic/rpf-desktop/releases/latest):
 
-- Windows: `React-Portal-Forge-<version>-x64.exe` (an NSIS installer).
-- macOS: `React-Portal-Forge-<version>-arm64.dmg`.
-
-The builds are currently **unsigned** (signing is planned). Windows SmartScreen warns about an unknown publisher:
-choose "More info", then "Run anyway". macOS refuses to open the app the first time: open System Settings › Privacy &
-Security and choose "Open Anyway".
+- Windows: `React-Portal-Forge-<version>-x64.exe` (an NSIS installer, signed by James Freund).
+- macOS: `React-Portal-Forge-<version>-arm64.dmg`, once macOS signing and notarization are set up. Until then
+  releases carry no macOS build (an unsigned Mac app can't update itself); build one from source with `pnpm dist`.
 
 ## Usage
 
@@ -107,8 +104,14 @@ Scripts:
 
 `bun run scripts/build-desktop-artifact.ts` takes `--platform win|mac|linux`, `--arch`, `--target` (`nsis`, `dmg`,
 `AppImage`, `dir`), `--skip-build`, `--version <x.y.z>`, `--output-dir <dir>` and `--test-identity` (a side-by-side
-"React Portal Forge Test" build that never touches an installed copy). Pushing a version tag (`v1.2.3`) builds the
-Windows and macOS installers in CI and publishes them, with the update feed, as a GitHub release.
+"React Portal Forge Test" build that never touches an installed copy), and `--signed` (CI only: see below).
+
+Releases come from CI (`.github/workflows/release.yml`). Pushing a version tag (`v1.2.3`, matching `package.json`)
+builds the Windows and macOS installers, signs them, merges the update feed (`latest*.yml`, checked against the signed
+files by `scripts/update-manifests.ts`) and uploads it all to a **draft** GitHub release; publishing the draft makes
+it the release the app updates from. Windows is signed with Azure Artifact Signing through GitHub OIDC (the `release`
+environment, repository variables `AZURE_*`); macOS is signed and notarized once the `APPLE_*` secrets exist. A manual
+run of the workflow on main builds and signs the same way, as workflow artifacts or a draft test prerelease.
 
 ## License
 

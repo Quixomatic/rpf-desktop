@@ -1,19 +1,62 @@
-# Builds the installers on each OS when a version tag (v1.2.3) is pushed and publishes them, with electron-updater's
-# feed files (latest*.yml), as a GitHub release of this repository: the app's auto-update reads its feed from here.
-# Signing (Azure Artifact Signing on Windows, Developer ID + notarization on macOS) comes in through repository
-# secrets once they exist; without them the installers are unsigned.
+# Builds, signs and drafts a release of the desktop app (.plans/forge-desktop.md D4).
+#
+# A version tag (v1.2.3, matching package.json) builds the installers on each OS, signs them, merges the per-platform
+# electron-updater manifests (latest*.yml) into one feed, checks the feed's hashes against the signed files, and
+# uploads everything to a DRAFT GitHub release of this repository. Nothing is public until the draft is published by
+# hand; the app's auto-update reads the published release's feed.
+#
+# Run by hand (workflow_dispatch, on main) it builds and signs the same way and keeps the files as workflow artifacts;
+# with "draft" checked it also makes a draft prerelease under a `ci-<run id>` tag name (the tag is only created if the
+# draft is ever published, so deleting the draft leaves nothing behind).
+#
+# Signing:
+# - Windows: Azure Artifact Signing. The job logs in to Azure with GitHub OIDC (no stored secret): the
+#   `airwave-github-ci` app registration has a federated credential for this repository's `release` environment,
+#   which only main and v*.*.* tags may use. Repository variables: AZURE_CLIENT_ID, AZURE_TENANT_ID,
+#   AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE,
+#   AZURE_SIGNING_PUBLISHER. A tag build fails without them; a manual run builds unsigned.
+# - macOS: Developer ID + notarization once these secrets exist: APPLE_CERTIFICATE_P12_BASE64,
+#   APPLE_CERTIFICATE_PASSWORD, APPLE_API_KEY_P8_BASE64, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID. Until then the mac
+#   build is still made (it proves the packaging) but stays a workflow artifact and is left off the release: an
+#   unsigned mac app can't install updates (Squirrel.Mac checks the code signature) and Gatekeeper blocks it.
 name: Release
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Also create a draft prerelease (tag name ci-<run id>) with the files
+        type: boolean
+        default: false
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
+    name: Build ${{ matrix.platform }}-${{ matrix.arch }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+          - os: macos-latest
+            platform: mac
+            arch: arm64
     runs-on: ${{ matrix.os }}
+    # The Azure federated credential trusts this environment only (deployment policy: main, v*.*.* tags).
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # `secrets` can't be read in a step's `if:`; decide once here.
+      WIN_SIGN_AVAILABLE: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ACCOUNT != '' }}
+      MAC_SIGN_AVAILABLE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_API_KEY_P8_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +87,22 @@ jobs:
         with:
           repository: Quixomatic/rpf-desktop
           path: rpf-desktop
+      - name: The tag matches package.json
+        if: github.ref_type == 'tag'
+        working-directory: rpf-desktop
+        shell: bash
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json ($version)"
+            exit 1
+          fi
+      - name: A release build is signed
+        if: github.ref_type == 'tag' && matrix.platform == 'win' && env.WIN_SIGN_AVAILABLE != 'true'
+        shell: bash
+        run: |
+          echo "::error::The Azure signing variables are missing: a release's Windows installer must be signed"
+          exit 1
       - name: Workspace file (the TurboForge layout)
         shell: bash
         run: |
@@ -80,18 +139,142 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: pnpm install --no-frozen-lockfile
-      - name: The tag matches package.json
-        working-directory: rpf-desktop
+
+      # Windows signing credentials: the Azure CLI, logged in with this job's GitHub OIDC token. The TrustedSigning
+      # module (used by electron-builder's azureSignOptions and scripts/sign-windows.ps1) finds them through its
+      # credential chain (AzureCliCredential), the way the Airwave release signs after its login.
+      - name: Azure login (OIDC)
+        if: matrix.platform == 'win' && env.WIN_SIGN_AVAILABLE == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The OIDC assertion the CLI logged in with expires within minutes, but signing starts only after the app is
+      # built. Fetching a code-signing token now caches one (valid about an hour) that the signing calls reuse.
+      - name: Cache a code-signing token
+        if: matrix.platform == 'win' && env.WIN_SIGN_AVAILABLE == 'true'
         shell: bash
-        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+        run: az account get-access-token --scope https://codesigning.azure.net/.default --query expiresOn -o tsv
+
+      # macOS signing material: the API key as a file (electron-builder's notarize reads APPLE_API_KEY as a path).
+      - name: Notarization key
+        if: matrix.platform == 'mac' && env.MAC_SIGN_AVAILABLE == 'true'
+        shell: bash
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          echo "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+
       - name: Installers
         working-directory: rpf-desktop
-        run: pnpm run dist
-      - uses: softprops/action-gh-release@v2
+        shell: bash
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_PUBLISHER: ${{ vars.AZURE_SIGNING_PUBLISHER }}
+          # Empty unless this is a signed mac build (the build script drops empty variables).
+          CSC_LINK: ${{ matrix.platform == 'mac' && env.MAC_SIGN_AVAILABLE == 'true' && secrets.APPLE_CERTIFICATE_P12_BASE64 || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.platform == 'mac' && env.MAC_SIGN_AVAILABLE == 'true' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.platform == 'mac' && env.MAC_SIGN_AVAILABLE == 'true' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.platform == 'mac' && env.MAC_SIGN_AVAILABLE == 'true' && secrets.APPLE_API_ISSUER_ID || '' }}
+        run: |
+          signed=''
+          if [ "${{ matrix.platform }}" = win ] && [ "$WIN_SIGN_AVAILABLE" = true ]; then signed='--signed'; fi
+          if [ "${{ matrix.platform }}" = mac ] && [ "$MAC_SIGN_AVAILABLE" = true ]; then signed='--signed'; fi
+          echo "Building ${{ matrix.platform }}-${{ matrix.arch }} ${signed:-(unsigned)}"
+          bun run scripts/build-desktop-artifact.ts --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} $signed
+
+      - name: Check the installer's signature (Windows)
+        if: matrix.platform == 'win' && env.WIN_SIGN_AVAILABLE == 'true'
+        working-directory: rpf-desktop/release
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ vars.AZURE_SIGNING_PUBLISHER }}
+        run: |
+          foreach ($f in Get-ChildItem -Filter *.exe) {
+            $s = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            $who = if ($s.SignerCertificate) { $s.SignerCertificate.GetNameInfo('SimpleName', $false) } else { '' }
+            Write-Host "$($f.Name): $($s.Status), signed by '$who', timestamp by $($s.TimeStamperCertificate.Subject)"
+            if ($s.Status -ne 'Valid' -or $who -ne $env:PUBLISHER -or -not $s.TimeStamperCertificate) { exit 1 }
+          }
+      - name: Check the update feed against the files
+        working-directory: rpf-desktop
+        shell: bash
+        run: bun run scripts/update-manifests.ts --out "$RUNNER_TEMP/feed-check" release
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
             rpf-desktop/release/*.exe
             rpf-desktop/release/*.dmg
             rpf-desktop/release/*.zip
             rpf-desktop/release/*.blockmap
             rpf-desktop/release/latest*.yml
+          if-no-files-found: error
+
+  release:
+    name: Feed + draft release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      MAC_SIGN_AVAILABLE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_API_KEY_P8_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/download-artifact@v4
+        with:
+          path: jobs
+          pattern: desktop-*
+      # One feed per platform: same-named manifests of several jobs (two macOS arches) are merged, then every manifest
+      # is checked against the files it names.
+      - name: Merge the update feed
+        shell: bash
+        run: |
+          dirs=(jobs/desktop-win-*)
+          if [ "$MAC_SIGN_AVAILABLE" = true ]; then
+            dirs+=(jobs/desktop-mac-*)
+          else
+            echo "::notice::The macOS build is unsigned: kept as a workflow artifact, left off the release"
+          fi
+          bun run scripts/update-manifests.ts --out release "${dirs[@]}"
+          ls -la release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release/*
+      - name: Draft release
+        if: github.ref_type == 'tag' || inputs.draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          # This version's CHANGELOG section ("## 1.2.3" up to the next "## ").
+          awk -v v="$version" 'index($0, "## " v) == 1 { f = 1; next } /^## / { if (f) exit } f' CHANGELOG.md > notes.md
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            title="React Portal Forge $version"
+            extra=()
+          else
+            tag="ci-$GITHUB_RUN_ID"
+            title="CI test build $version (run $GITHUB_RUN_NUMBER)"
+            extra=(--prerelease --target "$GITHUB_SHA")
+            printf 'Test build from a manual run of the release workflow (%s). Not a release: delete it after checking.\n\n' \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" | cat - notes.md > notes.tmp
+            mv notes.tmp notes.md
+          fi
+          if gh release view "$tag" --json isDraft --jq .isDraft > is-draft.txt 2>/dev/null; then
+            # A re-run refreshes its own draft; a published release is never touched.
+            if [ "$(cat is-draft.txt)" != true ]; then echo "::error::$tag is already published"; exit 1; fi
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --draft --title "$title" --notes-file notes.md "${extra[@]}"
+          fi
+          echo "Draft: $(gh release view "$tag" --json url --jq .url)"
