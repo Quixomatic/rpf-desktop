@@ -3,6 +3,14 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.2 (unreleased)
+
+- **A forced stop waits for the server's exit after the kill.** The exit wait used to start before the process-table
+  read, so a slow read (PowerShell's CIM query on a cold machine) could use up the whole budget and the stop returned
+  right after the kill with the server's exit still on its way (the v1.0.1 CI flake in
+  `stop: a server that ignores fd 3 is killed after the grace period`). Now: grace, table read, kill, then up to
+  `killWaitMs` for the exit. The table read is injectable (`snapshot`), and a test reproduces the slow read.
+
 ## 1.0.1 (2026-12-01)
 
 - **Quitting ends all of Forge.** Closing the window, File › Exit and every other quit now take everything Forge

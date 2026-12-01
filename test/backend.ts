@@ -90,13 +90,33 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
     );
 }
 {
+    // The CI flake (v1.0.1): a process-table read slower than the kill wait (a cold runner's PowerShell) used up the
+    // stop's whole budget, so stop() returned right after the kill, before the exit arrived. The exit wait now starts
+    // after the kill.
+    const m = manager('stubborn', {
+        stopGraceMs: 100,
+        killWaitMs: 400,
+        snapshot: () => new Promise((r) => setTimeout(() => r([]), 2000)),
+    });
+    m.start();
+    await next(m, 'ready');
+    await m.stop();
+    ok('stop: a slow table read still waits for the killed server to exit', m.pid === undefined);
+}
+{
     // A stuck server whose child started a detached grandchild: the forced stop ends all three, grandchild included
     // (a plain tree kill can't reach it once its parent is gone; the table snapshot does).
     const treeFile = join(TMP, 'tree.json');
-    const m = manager('stubborn-tree', { stopGraceMs: 300, env: { FAKE_MODE: 'stubborn-tree', FAKE_TREE: treeFile } });
+    // A generous kill wait: the table read (PowerShell's CIM query) is slow on a cold CI runner, and a read that
+    // times out can't find the grandchild.
+    const m = manager('stubborn-tree', {
+        stopGraceMs: 300,
+        killWaitMs: 30_000,
+        env: { FAKE_MODE: 'stubborn-tree', FAKE_TREE: treeFile },
+    });
     m.start();
     await next(m, 'ready');
-    const until = Date.now() + 10_000;
+    const until = Date.now() + 30_000;
     while (!existsSync(treeFile) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
     const tree = existsSync(treeFile) ? JSON.parse(readFileSync(treeFile, 'utf8')) : {};
     const server = m.pid;

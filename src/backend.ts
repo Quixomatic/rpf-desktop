@@ -1,7 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Readable, Writable } from 'node:stream';
-import { killPids, killTree, pidAlive, snapshotTree, withDeadline } from '@quixomatic/rpf-forge/src/server/shutdown.ts';
+import {
+    killPids,
+    killTree,
+    pidAlive,
+    snapshotTree,
+    withDeadline,
+    type ProcessRow,
+} from '@quixomatic/rpf-forge/src/server/shutdown.ts';
 
 /**
  * The Forge server as a child of the app (.plans/forge-desktop.md §4.2, after the reference app's
@@ -90,6 +97,16 @@ async function killWithTree(pid: number): Promise<void> {
     if (tree.done && tree.value?.length) killPids(tree.value.map((r) => r.pid));
 }
 
+/**
+ * Whether a promise settles within a time, without leaving the timer behind.
+ * @param p the promise
+ * @param ms the time
+ * @returns true when it settled in time
+ */
+async function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+    return (await withDeadline(p, ms)).done;
+}
+
 /** The settings line on fd 3 (rpforge's DesktopBootstrap). */
 export interface BootstrapSettings {
     version: 1;
@@ -136,6 +153,8 @@ export interface BackendOptions {
     stopGraceMs?: number;
     /** After a kill (or a stuck stop), how long to wait for the exit before going on, and for the process table. */
     killWaitMs?: number;
+    /** Reads the server's process tree before a forced stop (default: rpf-forge's snapshotTree; tests slow it down). */
+    snapshot?: (pid: number) => Promise<ProcessRow[]>;
     /** Restart backoff: first delay and cap. */
     restartBaseMs?: number;
     restartMaxMs?: number;
@@ -364,22 +383,15 @@ export class BackendManager extends EventEmitter {
         const gone = new Promise<void>((r) => child.once('exit', () => r()));
         (child.stdio[3] as Writable).end();
         const grace = o.timeoutMs ?? this.o.stopGraceMs;
-        let forced: Promise<void> | null = null;
-        const timer = setTimeout(() => {
-            this.output(
-                `Forge's server didn't stop within ${grace} ms; killing it with everything it started.`,
-                'stderr'
-            );
-            forced = this.forceStop(child);
-        }, grace);
-        // The server ends what it started itself (rpf-forge's close reaps its process tree). A quit never waits
-        // forever: once killed, the exit gets a few seconds, then the app goes on (the reference app's stop budget).
-        let capTimer: NodeJS.Timeout | undefined;
-        const cap = new Promise<void>((r) => (capTimer = setTimeout(r, grace + this.o.killWaitMs)));
-        await Promise.race([gone, cap]);
-        clearTimeout(timer);
-        clearTimeout(capTimer);
-        if (forced) await forced;
+        // The server ends what it started itself (rpf-forge's close reaps its process tree).
+        if (await settlesWithin(gone, grace)) return;
+        this.output(`Forge's server didn't stop within ${grace} ms; killing it with everything it started.`, 'stderr');
+        await this.forceStop(child);
+        // The exit wait starts after the kill, not before the table read: a slow read used to use up the budget, so
+        // stop() could return with the killed server's exit still on its way (and the child still set). A quit still
+        // never waits forever: a server that survives its kill is left after this (the reference app's stop budget).
+        if (!(await settlesWithin(gone, this.o.killWaitMs)))
+            this.output(`Forge's server didn't exit within ${this.o.killWaitMs} ms of its kill.`, 'stderr');
     }
 
     /**
@@ -390,7 +402,9 @@ export class BackendManager extends EventEmitter {
      */
     private async forceStop(child: ChildProcess): Promise<void> {
         const pid = child.pid;
-        const tree = pid ? await withDeadline(snapshotTree(pid), this.o.killWaitMs) : { done: false as const };
+        const tree = pid
+            ? await withDeadline((this.o.snapshot ?? snapshotTree)(pid), this.o.killWaitMs)
+            : { done: false as const };
         killTree(pid);
         child.kill();
         if (tree.done && tree.value?.length) killPids(tree.value.map((r) => r.pid));
