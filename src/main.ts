@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path';
 import { confirmHolder, readForgeLock, type ForgeLock } from '@quixomatic/rpf-core/forge-lock.ts';
 import { askHandoff, describeHolder, enterLink, readForgeKeys } from '@quixomatic/rpf/src/commands/forge-host.ts';
 import { DeepLinkQueue, findDeepLinkArg, type DeepLink } from './activation.ts';
-import { BackendManager, type ConflictHolder, type ReadyInfo } from './backend.ts';
+import { awaitHolderExit, BackendManager, type ConflictHolder, type ReadyInfo } from './backend.ts';
 import { IPC } from './channels.ts';
 import { APP_IDENTITY, RELEASES_URL } from './config.ts';
 import { runProbe } from './dev-probe.ts';
@@ -138,6 +138,15 @@ let win: BrowserWindow | null = null;
 let backend: BackendManager | null = null;
 let current: ReadyInfo | null = null;
 let quitting = false;
+/**
+ * The quit's progress (after the reference app's quit state): `waiting` while the server stops, `allowed` once it
+ * has (or when the updater owns the quit), so the second before-quit goes through.
+ */
+let quitPhase: 'running' | 'waiting' | 'allowed' = 'running';
+/** When the quit started waiting for the server. */
+let quitWaitingSince = 0;
+/** Saves the window's bounds now (set by trackWindowState; the quit destroys the window without a close event). */
+let flushWindowState: (() => void) | null = null;
 /** The updater (configured at boot). */
 let updates: UpdateService | null = null;
 /** The last failure's text, for the crash page's Copy log button. */
@@ -291,6 +300,7 @@ function trackWindowState(w: BrowserWindow, saved: WindowState): void {
     };
     for (const ev of ['resize', 'move', 'maximize', 'unmaximize'] as const) w.on(ev as 'resize', schedule);
     w.on('close', flush);
+    flushWindowState = flush;
 }
 
 /**
@@ -657,9 +667,10 @@ async function resolveExisting(holder: ForgeLock | ConflictHolder): Promise<Exis
             });
             return 'quit';
         }
-        // Its lock goes when its process exits (it closes dev servers and Chrome first).
-        const until = Date.now() + 20_000;
-        while (readForgeLock(HOME) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+        // The app owns Forge from here: the browser Forge's process must be gone, not only its lock (it releases the
+        // lock just before it exits, after closing dev servers, Chrome and everything else it started).
+        const r = await awaitHolderExit(holder.pid, { lockHeld: () => !!readForgeLock(HOME) });
+        if (r === 'killed') log.write(`hand-off: the browser Forge (pid ${holder.pid}) didn't exit in time; ended it`);
         log.write('hand-off: the browser Forge stopped; starting the app server');
         return 'start';
     }
@@ -821,21 +832,50 @@ if (!app.requestSingleInstanceLock()) {
     // inline, since the quit proceeds as soon as this returns.
     electronAutoUpdater.on('before-quit-for-update', () => {
         quitting = true;
+        quitPhase = 'allowed';
         log.write('updater: allowing the updater-controlled quit');
         for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
     });
     app.on('activate', () => {
         if (app.isReady() && !win && !quitting) focusWindow();
     });
+    // Every quit (the window's close button, File › Exit, Ctrl+Q, a signal, the OS logging off) comes through here,
+    // as in the reference app: the window goes at once, the server stops in order (it ends everything it started and
+    // releases the lock), then the app exits. Nothing of Forge's keeps running after the app is gone.
     app.on('before-quit', (e) => {
-        if (!backend || backend.pid === undefined || quitting) return;
-        // The ordered stop: the server closes its children and releases the lock, then the app exits.
+        if (quitPhase === 'allowed') {
+            quitting = true;
+            return;
+        }
         e.preventDefault();
+        if (quitPhase === 'waiting') {
+            // A repeated quit while the stop hangs is the user's way out (the stop has its own kill and deadline,
+            // so this is a last resort).
+            if (Date.now() - quitWaitingSince >= QUIT_STALL_MS) {
+                log.write('quitting: the server stop stalled; exiting without it');
+                backend?.killNow();
+                app.exit(0);
+            }
+            return;
+        }
+        quitPhase = 'waiting';
+        quitWaitingSince = Date.now();
         quitting = true;
+        flushWindowState?.();
+        for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
         log.write('quitting: stopping the server');
-        void backend.stop().then(() => {
-            log.write('server stopped');
-            app.quit();
-        });
+        void (backend?.stop() ?? Promise.resolve())
+            .catch((err) => log.write(`quitting: the server stop failed: ${(err as Error).message}`))
+            .finally(() => {
+                log.write('server stopped');
+                quitPhase = 'allowed';
+                app.quit();
+            });
     });
+    // An exit that skipped the ordered stop (app.exit, a crash in this process): end the server and its tree now,
+    // synchronously, rather than leave it to the OS.
+    process.on('exit', () => backend?.killNow());
 }
+
+/** After this long, a second quit while the server stops exits without waiting (the reference app's 10 s). */
+const QUIT_STALL_MS = 10_000;

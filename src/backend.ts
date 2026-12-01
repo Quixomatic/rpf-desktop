@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Readable, Writable } from 'node:stream';
-import { killTree } from '@quixomatic/rpf-forge/src/server/shutdown.ts';
+import { killPids, killTree, pidAlive, snapshotTree, withDeadline } from '@quixomatic/rpf-forge/src/server/shutdown.ts';
 
 /**
  * The Forge server as a child of the app (.plans/forge-desktop.md §4.2, after the reference app's
@@ -45,6 +45,49 @@ export function mergeEnv(
         if (typeof v === 'string') env[k] = v;
     }
     return env;
+}
+
+/** How long a browser Forge that agreed to stop gets to exit (its own stop deadline is 25 s). */
+export const HANDOFF_EXIT_MS = 30_000;
+
+/**
+ * Waits for a browser Forge that took the hand-off's quit to be gone: its lock released and its process exited. The
+ * app owns Forge from then on, so a process that is still there at the deadline is ended (with what it started).
+ * @param pid the browser Forge's pid (the lock record's)
+ * @param o.lockHeld whether the lock is still held
+ * @param o.deadlineMs how long to wait (default HANDOFF_EXIT_MS)
+ * @param o.isAlive the liveness check (tests)
+ * @param o.kill ends the process and its tree (tests)
+ * @param o.pollMs how often to look
+ * @returns `exited`, or `killed` when it had to be ended
+ */
+export async function awaitHolderExit(
+    pid: number,
+    o: {
+        lockHeld: () => boolean;
+        deadlineMs?: number;
+        isAlive?: (pid: number) => boolean;
+        kill?: (pid: number) => Promise<void>;
+        pollMs?: number;
+    }
+): Promise<'exited' | 'killed'> {
+    const isAlive = o.isAlive ?? pidAlive;
+    const until = Date.now() + (o.deadlineMs ?? HANDOFF_EXIT_MS);
+    while ((o.lockHeld() || isAlive(pid)) && Date.now() < until)
+        await new Promise((r) => setTimeout(r, o.pollMs ?? 200));
+    if (!isAlive(pid)) return 'exited';
+    await (o.kill ?? killWithTree)(pid);
+    return 'killed';
+}
+
+/**
+ * Kills a process with its whole tree, grandchildren whose parent already exited included (a table snapshot first).
+ * @param pid the process
+ */
+async function killWithTree(pid: number): Promise<void> {
+    const tree = await withDeadline(snapshotTree(pid), 5000);
+    killTree(pid);
+    if (tree.done && tree.value?.length) killPids(tree.value.map((r) => r.pid));
 }
 
 /** The settings line on fd 3 (rpforge's DesktopBootstrap). */
@@ -91,6 +134,8 @@ export interface BackendOptions {
     readyTimeoutMs?: number;
     /** After closing fd 3, wait this long for the exit before killing. */
     stopGraceMs?: number;
+    /** After a kill (or a stuck stop), how long to wait for the exit before going on, and for the process table. */
+    killWaitMs?: number;
     /** Restart backoff: first delay and cap. */
     restartBaseMs?: number;
     restartMaxMs?: number;
@@ -123,7 +168,13 @@ export class BackendManager extends EventEmitter {
     private readonly o: Required<
         Pick<
             BackendOptions,
-            'readyTimeoutMs' | 'stopGraceMs' | 'restartBaseMs' | 'restartMaxMs' | 'maxCrashes' | 'crashWindowMs'
+            | 'readyTimeoutMs'
+            | 'stopGraceMs'
+            | 'killWaitMs'
+            | 'restartBaseMs'
+            | 'restartMaxMs'
+            | 'maxCrashes'
+            | 'crashWindowMs'
         >
     > &
         BackendOptions;
@@ -136,6 +187,7 @@ export class BackendManager extends EventEmitter {
         this.o = {
             readyTimeoutMs: 60_000,
             stopGraceMs: 7_000,
+            killWaitMs: 3_000,
             restartBaseMs: 500,
             restartMaxMs: 10_000,
             maxCrashes: 5,
@@ -177,6 +229,12 @@ export class BackendManager extends EventEmitter {
             env,
             stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
             windowsHide: true,
+            // Windows: outside the job object Node puts its children in, which kills them outright when this app
+            // dies. A crashed or killed app then still gets the ordered stop: the bootstrap pipe closes (and the
+            // launcher watch sees the app gone), the server ends everything it started and releases the lock, instead
+            // of being cut off with its detached grandchildren running and the lock left behind. The app has no
+            // console either way, so nothing about windows changes. Elsewhere the pipe alone does this.
+            detached: process.platform === 'win32',
         });
         this.child = child;
         const bootstrap: BootstrapSettings = { ...this.o.bootstrap, version: 1, host: 'desktop', controlFd: 4 };
@@ -287,10 +345,10 @@ export class BackendManager extends EventEmitter {
     }
 
     /**
-     * The ordered stop: closes fd 3 (the server shuts down cleanly, each of its closes under a deadline, and releases
-     * the lock), waits up to the grace period, then kills the server with everything it started (forge-app's
-     * killTree: on Windows a plain kill leaves its `rpf mcp` children, which run this app's binary, holding files the
-     * updater replaces).
+     * The ordered stop: closes fd 3 (the server shuts down cleanly, each of its closes under a deadline, ends every
+     * process it started and releases the lock), waits up to the grace period, then kills the server with everything
+     * it started (forceStop: on Windows a plain kill leaves its `rpf mcp` children, which run this app's binary,
+     * holding files the updater replaces).
      * @param o.timeoutMs the grace period (default: stopGraceMs)
      * @returns once the child is gone
      */
@@ -305,16 +363,50 @@ export class BackendManager extends EventEmitter {
         }
         const gone = new Promise<void>((r) => child.once('exit', () => r()));
         (child.stdio[3] as Writable).end();
+        const grace = o.timeoutMs ?? this.o.stopGraceMs;
+        let forced: Promise<void> | null = null;
         const timer = setTimeout(() => {
             this.output(
-                `Forge's server didn't stop within ${o.timeoutMs ?? this.o.stopGraceMs} ms; killing it.`,
+                `Forge's server didn't stop within ${grace} ms; killing it with everything it started.`,
                 'stderr'
             );
-            killTree(child.pid);
-            child.kill();
-        }, o.timeoutMs ?? this.o.stopGraceMs);
-        await gone;
+            forced = this.forceStop(child);
+        }, grace);
+        // The server ends what it started itself (rpf-forge's close reaps its process tree). A quit never waits
+        // forever: once killed, the exit gets a few seconds, then the app goes on (the reference app's stop budget).
+        let capTimer: NodeJS.Timeout | undefined;
+        const cap = new Promise<void>((r) => (capTimer = setTimeout(r, grace + this.o.killWaitMs)));
+        await Promise.race([gone, cap]);
         clearTimeout(timer);
+        clearTimeout(capTimer);
+        if (forced) await forced;
+    }
+
+    /**
+     * Kills a server that didn't stop: snapshots its process tree first (Claude Code's shells, MCP servers and other
+     * grandchildren whose own parent already exited are only found through the table), then kills the server with
+     * its tree and every process of the snapshot.
+     * @param child the server
+     */
+    private async forceStop(child: ChildProcess): Promise<void> {
+        const pid = child.pid;
+        const tree = pid ? await withDeadline(snapshotTree(pid), this.o.killWaitMs) : { done: false as const };
+        killTree(pid);
+        child.kill();
+        if (tree.done && tree.value?.length) killPids(tree.value.map((r) => r.pid));
+    }
+
+    /**
+     * Kills the server and its tree at once, synchronously (the app is exiting without the ordered stop). No-op when
+     * no server runs.
+     */
+    killNow(): void {
+        this.wanted = false;
+        if (this.restartTimer) clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+        const child = this.child;
+        if (!child || child.exitCode !== null || child.signalCode !== null) return;
+        killTree(child.pid);
     }
 
     /** Whether the app wants the server running (a crash restarts it; stop, conflict and failure clear it). */

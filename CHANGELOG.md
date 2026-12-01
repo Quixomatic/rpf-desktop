@@ -5,6 +5,17 @@ every release round gives all of them the same version.
 
 ## Unreleased
 
+- **Quitting ends all of Forge.** Closing the window, File › Exit and every other quit now take everything Forge
+  started with them (with rpf's new process-tree teardown), as the reference app's quit does: the window goes at once
+  (its size is saved first), the server stops in order, then the app exits. A stuck stop is killed with its whole
+  process tree, grandchildren whose parent already exited included, and never holds the quit more than a few seconds;
+  a second quit after 10 s exits without waiting. An exit that skips all this kills the server tree synchronously.
+- **A crashed or killed app still stops Forge in order (Windows).** The server child is started outside the job
+  object Node puts children in, which used to cut it off the moment the app died: now it sees the bootstrap pipe close,
+  ends what it started and releases `forge.lock` (before, the lock stayed behind and detached grandchildren kept
+  running).
+- **The hand-off waits for the browser Forge to be gone.** "Move it into the app" now waits for the `rpf forge`
+  process to exit, not only for its lock (up to 30 s), and ends it with its tree if it is still there.
 - **A dev copy for local builds.** Local builds and unpackaged runs are now "React Portal Forge Dev"
   (`src/identity.ts`): app id `com.turboforge.rpf.dev`, install folder `rpforge-dev`, its own Start menu and uninstall
   entries, Electron profile (`React Portal Forge Dev`), deep-link scheme `rpforge-dev://` and rpf home `~/.rpforge-dev`,

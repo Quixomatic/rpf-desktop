@@ -1,15 +1,17 @@
 /**
  * The backend supervisor (src/backend.ts) with a stand-in server (test/fake-server.mjs, plain Node): the bootstrap
  * line, ready and focus messages, the ordered stop through fd 3, the kill after the grace period, restart with
- * backoff and the crash-loop cutoff, the ready timeout, and that a conflict is not a crash.
+ * backoff and the crash-loop cutoff, the ready timeout, that a conflict is not a crash, the forced stop's tree kill
+ * (a detached grandchild included), the bounded stop, and the hand-off's wait for the browser Forge to exit.
  *
  *   bun run test/backend.ts
  */
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { BackendManager, type BackendOptions, type ReadyInfo } from '#src/backend.ts';
+import { awaitHolderExit, BackendManager, type BackendOptions, type ReadyInfo } from '#src/backend.ts';
+import { pidAlive } from '@quixomatic/rpf-forge/src/server/shutdown.ts';
 
 let failures = 0;
 /** One assertion line. */
@@ -86,6 +88,58 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
         'stop: a server that ignores fd 3 is killed after the grace period',
         Date.now() - t0 >= 250 && m.pid === undefined
     );
+}
+{
+    // A stuck server whose child started a detached grandchild: the forced stop ends all three, grandchild included
+    // (a plain tree kill can't reach it once its parent is gone; the table snapshot does).
+    const treeFile = join(TMP, 'tree.json');
+    const m = manager('stubborn-tree', { stopGraceMs: 300, env: { FAKE_MODE: 'stubborn-tree', FAKE_TREE: treeFile } });
+    m.start();
+    await next(m, 'ready');
+    const until = Date.now() + 10_000;
+    while (!existsSync(treeFile) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    const tree = existsSync(treeFile) ? JSON.parse(readFileSync(treeFile, 'utf8')) : {};
+    const server = m.pid;
+    await m.stop();
+    await new Promise((r) => setTimeout(r, 500));
+    ok(
+        'stop: a stuck server is killed with its child and detached grandchild',
+        !!tree.grandchild && !pidAlive(server!) && !pidAlive(tree.child) && !pidAlive(tree.grandchild),
+        { tree, server }
+    );
+    for (const p of [tree.child, tree.grandchild]) if (p && pidAlive(p)) process.kill(p);
+}
+{
+    // A stop never hangs: the quit goes on after the grace period plus the kill wait whatever the server does.
+    const m = manager('stubborn', { stopGraceMs: 200, killWaitMs: 300 });
+    m.start();
+    await next(m, 'ready');
+    const t0 = Date.now();
+    await m.stop();
+    ok('stop: bounded by the grace period plus the kill wait', Date.now() - t0 < 5_000, Date.now() - t0);
+}
+{
+    // The hand-off: the app waits for the browser Forge's lock and process, and ends a process that outstays it.
+    let lock = true;
+    let alive = true;
+    setTimeout(() => (lock = false), 100);
+    setTimeout(() => (alive = false), 250);
+    const killed: number[] = [];
+    const r1 = await awaitHolderExit(42, {
+        lockHeld: () => lock,
+        isAlive: () => alive,
+        kill: async (p) => void killed.push(p),
+        pollMs: 20,
+    });
+    ok('hand-off: waits for the lock and the process', r1 === 'exited' && killed.length === 0);
+    const r2 = await awaitHolderExit(43, {
+        lockHeld: () => false,
+        isAlive: () => true,
+        kill: async (p) => void killed.push(p),
+        deadlineMs: 150,
+        pollMs: 20,
+    });
+    ok('hand-off: a process still there at the deadline is ended', r2 === 'killed' && killed.join() === '43');
 }
 {
     const m = manager('crash', { maxCrashes: 3, crashWindowMs: 60_000 });
