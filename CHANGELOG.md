@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.1 (unreleased)
+## 1.0.1 (2026-12-01)
 
 - **Quitting ends all of Forge.** Closing the window, File › Exit and every other quit now take everything Forge
   started with them (with rpf's new process-tree teardown), as the reference app's quit does: the window goes at once
