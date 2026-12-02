@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.2 (unreleased)
+## 1.0.2 (2026-12-02)
 
 - **A forced stop waits for the server's exit after the kill.** The exit wait used to start before the process-table
   read, so a slow read (PowerShell's CIM query on a cold machine) could use up the whole budget and the stop returned
