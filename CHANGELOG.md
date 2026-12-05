@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.7 (unreleased)
+## 1.0.7 (2026-12-05)
 
 - Lockstep release with the other rpf packages (rpf-forge 1.0.7: the Build plan tab). No changes in this package.
 
