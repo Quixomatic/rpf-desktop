@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.6 (unreleased)
+## 1.0.6 (2026-12-05)
 
 - The startup page is Forge's centered loader (its tokens, light and dark): the step and a detail line ("Reading
   your shell's environment", "Starting the Forge server"), and "Restarting the Forge server… Attempt N" when the
