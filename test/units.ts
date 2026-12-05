@@ -15,7 +15,7 @@ import { mergeEnv } from '#src/backend.ts';
 import { esbuildBinaryIn, resolveLayout, unpackedPath } from '#src/environment.ts';
 import { logFileName, openDesktopLog, staleLogs } from '#src/logs.ts';
 import { buildMenuTemplate, nextZoomLevel, type MenuHandlers } from '#src/menu.ts';
-import { errorPage, esc, windowTitle } from '#src/pages.ts';
+import { errorPage, esc, loadingPage, windowTitle } from '#src/pages.ts';
 import {
     discoverShellEnv,
     extractEnv,
@@ -472,6 +472,19 @@ ok(
     'pages: crash page carries its buttons',
     decodeURIComponent(errorPage('r', 'o')).includes('forgeDesktop.openLogs()')
 );
+{
+    const html = decodeURIComponent(loadingPage('Starting Forge…', 'Attempt <2>'));
+    ok(
+        'pages: the loading page shows its step and an escaped detail',
+        html.includes('>Starting Forge…<') && html.includes('Attempt &#60;2&#62;'),
+        html.slice(-300)
+    );
+    ok(
+        'pages: the loader waits 150 ms and honors reduced motion',
+        html.includes('.15s forwards') && html.includes('prefers-reduced-motion:reduce')
+    );
+    ok('pages: no detail line without a detail', !decodeURIComponent(loadingPage('x')).includes('class="d"'));
+}
 
 ok(
     'title: the tab prefix becomes the app name',

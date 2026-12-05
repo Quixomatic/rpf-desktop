@@ -712,6 +712,7 @@ async function boot(): Promise<void> {
         return;
     }
     // A GUI launch doesn't get the terminal's PATH: ask the user's shell once (shell-env.ts), within a few seconds.
+    void win.loadURL(loadingPage('Starting Forge…', "Reading your shell's environment"));
     const shellEnv = await discoverShellEnv(process.platform, process.env).catch((e) => {
         log.write(`shell env: discovery failed (${(e as Error).message})`);
         return { env: {} as Record<string, string>, source: 'failed' };
@@ -745,6 +746,9 @@ async function boot(): Promise<void> {
     backend.on('restart', (r: { attempt: number; delayMs: number; code: number | null }) => {
         deepLinks.pause();
         log.write(`server exited (code ${r.code}); restart ${r.attempt} in ${r.delayMs} ms`);
+        // Before Forge ever showed, the window is still on the loading page: say what happens. Once Forge is on
+        // screen its page reconnects by itself, so it stays.
+        if (!current && win) void win.loadURL(loadingPage('Restarting the Forge server…', `Attempt ${r.attempt}`));
     });
     backend.on('conflict', async (holder: ConflictHolder) => {
         // Another Forge took the lock between our check and the server's start.
@@ -763,6 +767,7 @@ async function boot(): Promise<void> {
         if (!win) win = createWindow();
         void win.loadURL(errorPage(f.reason, f.output));
     });
+    void win.loadURL(loadingPage('Starting Forge…', 'Starting the Forge server'));
     backend.start();
 }
 
