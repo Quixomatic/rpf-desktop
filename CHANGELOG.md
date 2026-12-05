@@ -3,6 +3,10 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.7 (unreleased)
+
+- Lockstep release with the other rpf packages (rpf-forge 1.0.7: the Build plan tab). No changes in this package.
+
 ## 1.0.6 (2026-12-05)
 
 - The startup page is Forge's centered loader (its tokens, light and dark): the step and a detail line ("Reading
