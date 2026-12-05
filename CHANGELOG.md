@@ -3,6 +3,10 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.5 (unreleased)
+
+- Tests: `test/backend.ts` waits until the killed server tree is gone (10 s) instead of a fixed 500 ms.
+
 ## 1.0.4 (2026-12-04)
 
 - Lockstep release with the other rpf packages (rpf-core 1.0.4: workspace editor types, `rpf types`). No changes in this package.

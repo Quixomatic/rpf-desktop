@@ -121,7 +121,9 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
     const tree = existsSync(treeFile) ? JSON.parse(readFileSync(treeFile, 'utf8')) : {};
     const server = m.pid;
     await m.stop();
-    await new Promise((r) => setTimeout(r, 500));
+    // The OS reaps the killed tree on its own schedule: ask until every process is gone (10 s).
+    const gone = () => !pidAlive(server!) && !pidAlive(tree.child) && !pidAlive(tree.grandchild);
+    for (const end = Date.now() + 10_000; !gone() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
     ok(
         'stop: a stuck server is killed with its child and detached grandchild',
         !!tree.grandchild && !pidAlive(server!) && !pidAlive(tree.child) && !pidAlive(tree.grandchild),
