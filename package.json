@@ -1,6 +1,6 @@
 {
     "name": "@quixomatic/rpf-desktop",
-    "version": "1.0.7",
+    "version": "1.0.8",
     "private": true,
     "description": "React Portal Forge, the desktop app (Electron): runs rpf's Forge server as a child of the app binary and shows it in a window. Released as installers on this repository's GitHub releases; never published to npm.",
     "license": "MIT",
