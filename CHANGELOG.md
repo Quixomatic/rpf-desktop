@@ -3,6 +3,11 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.9 (unreleased)
+
+- Lockstep release with the other rpf packages. Forge 1.0.9 inside (rpf-core's "how to use it" lookups and
+  synonym-ranked catalog search). No changes in this package.
+
 ## 1.0.8 (2026-12-06)
 
 - Lockstep release with the other rpf packages. Forge 1.0.8 inside: the agent mini player drags and resizes like T3 Code's, and `rpf dev`'s proxy guards (security audit T2 to T4). No changes in this package.
