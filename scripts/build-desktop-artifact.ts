@@ -127,17 +127,35 @@ export const DEV_IDENTITY: BuildIdentity = IDENTITIES.dev;
 export const artifactStem = (identity: BuildIdentity) => identity.productName.replace(/\s+/g, '-');
 
 /**
+ * The folder electron-updater keeps its downloads in, under %LOCALAPPDATA% (app-update.yml `updaterCacheDirName`):
+ * electron-builder names it after the package name, which the staged package.json takes from the executable name.
+ * @param identity the build's identity
+ * @returns the folder's name, e.g. `react-portal-forge-updater`
+ */
+export function updaterCacheDirName(identity: BuildIdentity): string {
+    const name = identity.executableName.toLowerCase();
+    // Executable names are plain already; anything else would make electron-builder sanitize it to another name.
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(name))
+        throw new Error(`Not a plain executable name: ${identity.executableName}`);
+    return `${name}-updater`;
+}
+
+/**
  * The NSIS include for a build: our installer.nsh with the identity's scheme defined first, so the uninstaller cleans up
- * only this copy's deep-link registration (the dev copy's `rpforge-dev`, never the official app's `rpforge`).
+ * only this copy's deep-link registration (the dev copy's `rpforge-dev`, never the official app's `rpforge`), and its
+ * updater folder, where an update runs the previous version's uninstaller.
  * @param source installer.nsh's text
  * @param identity the build's identity
  * @returns the staged include's text
  */
 export function installerInclude(source: string, identity: BuildIdentity): string {
     if (!/^[a-z][a-z0-9+.-]*$/.test(identity.scheme)) throw new Error(`Not a URL scheme: ${identity.scheme}`);
-    // Guarded like the file's own default, in case the template includes it more than once in one compile.
-    const define = `!ifndef FORGE_SCHEME\n  !define FORGE_SCHEME "${identity.scheme}"\n!endif`;
-    return `; Staged by scripts/build-desktop-artifact.ts for ${identity.productName}.\n${define}\n\n${source}`;
+    // Guarded like the file's own defaults, in case the template includes it more than once in one compile.
+    const defines = [
+        `!ifndef FORGE_SCHEME\n  !define FORGE_SCHEME "${identity.scheme}"\n!endif`,
+        `!ifndef FORGE_UPDATER_DIR\n  !define FORGE_UPDATER_DIR "${updaterCacheDirName(identity)}"\n!endif`,
+    ].join('\n');
+    return `; Staged by scripts/build-desktop-artifact.ts for ${identity.productName}.\n${defines}\n\n${source}`;
 }
 
 /**

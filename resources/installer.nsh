@@ -7,10 +7,35 @@
   !define FORGE_SCHEME "rpforge"
 !endif
 
+; electron-updater's download folder under %LOCALAPPDATA% (app-update.yml updaterCacheDirName), staged the same way.
+!ifndef FORGE_UPDATER_DIR
+  !define FORGE_UPDATER_DIR "react-portal-forge-updater"
+!endif
+
 !ifndef BUILD_UNINSTALLER
   ; 1 once the installer found the app running (and is about to close it); read again in customInstall.
   Var forgeClosedRunningApp
 !endif
+
+; Where an update runs the previous version's uninstaller (that version's own signed "Uninstall <product>.exe", copied
+; out because its install folder is replaced). The stock template copies it to "old-uninstaller.exe" in %TEMP%, and
+; antivirus tools flag an unknown-looking exe started from there on every update. A plain name in the app's own updater
+; folder (where electron-updater already keeps the downloaded installer) is recognizable and takes one exclusion.
+; The installer is per-user, so the path is the signed-in user's %LOCALAPPDATA%, whatever the shell context is.
+!macro forgeOldUninstallerPath VAR
+  SetShellVarContext current
+  StrCpy ${VAR} "$LOCALAPPDATA\${FORGE_UPDATER_DIR}\${PRODUCT_NAME} Uninstaller (previous version).exe"
+  ${If} $installMode == "all"
+    SetShellVarContext all
+  ${EndIf}
+!macroend
+
+; Our hook in the template's uninstallOldVersion (patches/app-builder-lib@26.16.1.patch adds the insert point; the
+; stock template hardcodes $PLUGINSDIR\old-uninstaller.exe). It sets the path the old uninstaller is copied to and run
+; from; customInstall deletes the copy once the update is in place.
+!macro customOldUninstallerPath VAR
+  !insertmacro forgeOldUninstallerPath ${VAR}
+!macroend
 
 ; Our hook in the template's "is the app running" check (patches/app-builder-lib@26.16.1.patch adds the insert point;
 ; the stock template has none). It runs after a running copy was found and before the installer closes it. The
@@ -33,6 +58,11 @@
     ClearErrors
     WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
   !endif
+
+  ; The previous version's uninstaller has run (customOldUninstallerPath): remove the copy. A failed update leaves it
+  ; for the next one to overwrite.
+  !insertmacro forgeOldUninstallerPath $0
+  Delete "$0"
 
   ; After a silent install the template starts the app only when --force-run was passed. The in-app updater passes it;
   ; a package manager (WinGet) upgrading in the background doesn't, so the app it closed would stay closed. Start it

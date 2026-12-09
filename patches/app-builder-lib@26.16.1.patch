@@ -15,3 +15,23 @@ index 7d08e55f5ddf70e51ebd965803d001561bca6d71..898d6f859d37180ee31804722274f57b
        ${if} ${isUpdated}
          # allow app to exit without explicit kill
          Sleep 1000
+diff --git a/templates/nsis/include/installUtil.nsh b/templates/nsis/include/installUtil.nsh
+index 47367741632726ba0886ac516461dbe98b7aea58..9aa9672b2c117cc06046a3d3a8df5592868cfc71 100644
+--- a/templates/nsis/include/installUtil.nsh
++++ b/templates/nsis/include/installUtil.nsh
+@@ -206,7 +206,14 @@ Function uninstallOldVersion
+     StrCpy $0 "$0 --updated"
+   ${endif}
+ 
+-  StrCpy $uninstallerFileNameTemp "$PLUGINSDIR\old-uninstaller.exe"
++  # The template copies the previous version's uninstaller to a fixed "old-uninstaller.exe" in the plugins folder
++  # (under %TEMP%) and runs it there, with no option to change either. installer.nsh defines customOldUninstallerPath
++  # to name the copy and choose its folder (the app's updater folder); without it the stock path is kept.
++  !ifmacrodef customOldUninstallerPath
++    !insertmacro customOldUninstallerPath $uninstallerFileNameTemp
++  !else
++    StrCpy $uninstallerFileNameTemp "$PLUGINSDIR\old-uninstaller.exe"
++  !endif
+   !insertmacro copyFile "$uninstallerFileName" "$uninstallerFileNameTemp"
+ 
+   # Retry counter

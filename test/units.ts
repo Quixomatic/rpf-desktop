@@ -39,6 +39,7 @@ import {
     installerInclude,
     RELEASE_IDENTITY,
     TEST_IDENTITY,
+    updaterCacheDirName,
 } from '../scripts/build-desktop-artifact.ts';
 import { artifactOwner, identityProblems } from '../scripts/check-identity.ts';
 import { badgeCss, buildIdentityKind, IDENTITIES, identityHome, resolveIdentity } from '#src/identity.ts';
@@ -631,6 +632,14 @@ ok(
     ok(
         'installer include: the official scheme for the release',
         installerInclude('', RELEASE_IDENTITY).includes('!define FORGE_SCHEME "rpforge"')
+    );
+    ok(
+        "installer include: each copy runs the old uninstaller from its own updater folder (app-update.yml's)",
+        installerInclude('', RELEASE_IDENTITY).includes('!define FORGE_UPDATER_DIR "react-portal-forge-updater"') &&
+            installerInclude('', TEST_IDENTITY).includes(
+                '!define FORGE_UPDATER_DIR "react-portal-forge-test-updater"'
+            ) &&
+            updaterCacheDirName(DEV_IDENTITY) === 'rpforge-dev-updater'
     );
 
     ok(

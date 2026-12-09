@@ -3,6 +3,20 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.10 (unreleased)
+
+- **Updates no longer run an unknown "old-uninstaller.exe" from your temp folder.** Every update runs the previous
+  version's own signed uninstaller first. The installer used to copy it to `%TEMP%\ns….tmp\old-uninstaller.exe` and
+  start it there, and antivirus tools (AVG's CyberCapture) held it for analysis on every update. It is now copied to
+  the app's updater folder as "React Portal Forge Uninstaller (previous version).exe", run from there and deleted
+  once the update is in place, so one antivirus exclusion for `%LOCALAPPDATA%\react-portal-forge-updater` covers it
+  (and the downloaded update beside it). The new place applies from the first update made by this version's
+  installer. The installer template has no setting for it: `patches/app-builder-lib@26.16.1.patch` adds a
+  `customOldUninstallerPath` hook, set in `resources/installer.nsh`.
+- Tests: the updater folder staged into the installer for each copy (official, test, dev). Checked by hand with two
+  test-copy builds: installing 0.0.1, then updating to 0.0.2 silently as the updater does, ran the old uninstaller
+  from the test copy's updater folder under its new name, and left only the installer copy there.
+
 ## 1.0.9 (2026-12-08)
 
 - Lockstep release with the other rpf packages. Forge 1.0.9 inside (rpf-core's "how to use it" lookups and
