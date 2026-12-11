@@ -3,6 +3,8 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.11 (unreleased)
+
 ## 1.0.10 (2026-12-09)
 
 - **Updates no longer run an unknown "old-uninstaller.exe" from your temp folder.** Every update runs the previous
