@@ -3,6 +3,10 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.12 (unreleased)
+
+- Tests: the server manager's waits end with their event, so a slow machine no longer fails them.
+
 ## 1.0.11 (2026-12-11)
 
 - **Voice input.** The app now carries the speech engine behind Forge's new voice input (Settings › Voice, off by

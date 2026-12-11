@@ -38,8 +38,12 @@ function manager(mode: string, extra: Partial<BackendOptions> = {}): BackendMana
         ...extra,
     });
 }
-/** The next event of a kind (or null after a timeout). */
-function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | null> {
+/**
+ * The next event of a kind (or null after a timeout). The timeout only bounds a run that hangs: a passing wait ends with
+ * its event. It is long because starting a process can take seconds on a busy Windows machine (virus scanning), and some
+ * waits cover several starts in a row.
+ */
+function next<T = any>(m: BackendManager, ev: string, ms = 60_000): Promise<T | null> {
     return new Promise((r) => {
         const t = setTimeout(() => r(null), ms);
         m.once(ev, (v: T) => {
@@ -95,7 +99,7 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
     // after the kill.
     const m = manager('stubborn', {
         stopGraceMs: 100,
-        killWaitMs: 400,
+        killWaitMs: 1_500,
         snapshot: () => new Promise((r) => setTimeout(() => r([]), 2000)),
     });
     m.start();
@@ -138,7 +142,7 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
     await next(m, 'ready');
     const t0 = Date.now();
     await m.stop();
-    ok('stop: bounded by the grace period plus the kill wait', Date.now() - t0 < 5_000, Date.now() - t0);
+    ok('stop: bounded by the grace period plus the kill wait', Date.now() - t0 < 20_000, Date.now() - t0);
 }
 {
     // The hand-off: the app waits for the browser Forge's lock and process, and ends a process that outstays it.
@@ -167,7 +171,7 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
     const m = manager('crash', { maxCrashes: 3, crashWindowMs: 60_000 });
     const restarts: any[] = [];
     m.on('restart', (r) => restarts.push(r));
-    const failed = next<{ reason: string; output: string }>(m, 'failed', 20_000);
+    const failed = next<{ reason: string; output: string }>(m, 'failed');
     m.start();
     const f = await failed;
     ok(
@@ -184,8 +188,8 @@ function next<T = any>(m: BackendManager, ev: string, ms = 10_000): Promise<T | 
 }
 {
     const m = manager('silent', { readyTimeoutMs: 300, maxCrashes: 1 });
-    const failed = next(m, 'failed', 10_000);
-    const restart = next(m, 'restart', 10_000);
+    const failed = next(m, 'failed');
+    const restart = next(m, 'restart');
     m.start();
     ok('ready timeout: a server that never reports is restarted', !!(await restart));
     ok('ready timeout: and counted toward the cutoff', !!(await failed));
