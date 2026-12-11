@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.11 (unreleased)
+## 1.0.11 (2026-12-11)
 
 - **Voice input.** The app now carries the speech engine behind Forge's new voice input (Settings › Voice, off by
   default): dictate into the chat composer, and your speech is turned into text on this computer. The installed app
