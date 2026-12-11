@@ -26,13 +26,17 @@
         "dev": "bun run scripts/build.ts && bun run scripts/start.ts",
         "start": "bun run scripts/start.ts",
         "typecheck": "bunx tsc --noEmit -p tsconfig.json",
-        "test": "bun run test/backend.ts && bun run test/units.ts && bun run test/updates.ts && bun run test/bootstrap.ts",
+        "notices": "bun run scripts/third-party-notices.ts",
+        "test": "bun run test/voice.ts && bun run test/backend.ts && bun run test/units.ts && bun run test/updates.ts && bun run test/release-notes.ts && bun run test/bootstrap.ts",
+        "release-notes": "bun run scripts/release-notes.ts",
         "mock-update-server": "bun run scripts/mock-update-server.ts",
         "dist": "bun run scripts/build-desktop-artifact.ts",
         "icons": "electron scripts/render-icons.mjs"
     },
     "dependencies": {
-        "electron-updater": "6.8.9"
+        "electron-updater": "6.8.9",
+        "koffi": "3.3.6",
+        "transcribe-cpp": "0.4.1"
     },
     "devDependencies": {
         "@quixomatic/rpf": "workspace:*",

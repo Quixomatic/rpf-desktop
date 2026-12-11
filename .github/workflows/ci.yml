@@ -64,6 +64,7 @@ jobs:
             '@napi-rs/keyring': true
             bun: true
             electron-winstaller: false
+            koffi: false
 
           patchedDependencies:
             app-builder-lib@26.16.1: rpf-desktop/patches/app-builder-lib@26.16.1.patch

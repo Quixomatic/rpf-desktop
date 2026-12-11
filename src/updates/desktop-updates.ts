@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { compareVersions } from '@quixomatic/rpf-core/update/update-check.ts';
 import { UpdaterOperationError, type ElectronUpdater, type UpdaterFeed } from './electron-updater.ts';
-import { notesForOffer, releaseNoteGroups } from './release-notes.ts';
+import { notesForOffer, offerNotes } from './release-notes.ts';
 import {
     nextUpdateState,
     startingUpdateState,
@@ -837,7 +837,7 @@ export class UpdateService {
             const info = raw as OfferInfo | undefined;
             if (typeof info?.version !== 'string') throw new Error('update-available came without a version');
             if (this.offerShown() && this.state.availableVersion === info.version) return;
-            const notes = releaseNoteGroups(notesForOffer(info), info.version, info.releaseDate);
+            const notes = offerNotes(notesForOffer(info), info.version, info.releaseDate);
             this.apply({
                 kind: 'offered',
                 at: this.stamp(),
@@ -848,7 +848,7 @@ export class UpdateService {
             this.loggedPercent = -1;
             this.o.log.info('an update is available', {
                 version: info.version,
-                noteGroups: notes.releaseNotes.length,
+                versionsWithNotes: notes.releaseNotes.length,
                 omitted: notes.omittedReleaseCount,
             });
         } catch (e) {

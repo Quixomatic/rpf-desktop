@@ -22,7 +22,7 @@ import {
 } from '#src/updates/desktop-updates.ts';
 import { UpdaterOperationError, type ElectronUpdater } from '#src/updates/electron-updater.ts';
 import { RELAUNCH_ENV_MAX_AGE_MS, saveRelaunchEnv, takeRelaunchEnv } from '#src/updates/relaunch-env.ts';
-import { releaseNoteGroups, notesForOffer } from '#src/updates/release-notes.ts';
+import { notesForOffer, offerNotes } from '#src/updates/release-notes.ts';
 import {
     startingUpdateState,
     nextUpdateState,
@@ -333,7 +333,7 @@ function harness(
         'check: an update is available',
         c.checked && c.state.status === 'available' && c.state.availableVersion === '0.1.1'
     );
-    ok('check: its notes', c.state.releaseNotes[0]?.items[0] === 'Fixed the thing', c.state.releaseNotes);
+    ok('check: its notes', c.state.releaseNotes[0]?.sections[0]?.items[0] === 'Fixed the thing', c.state.releaseNotes);
     const d = await h.u.download();
     ok('download: completed', d.accepted && d.completed && d.state.status === 'downloaded', d);
     ok('download: re-checked first', h.updater.calls.slice(-3).join() === 'check,disableDifferential=false,download');
@@ -494,12 +494,16 @@ function harness(
 
 // ---- release notes
 {
-    const n = releaseNoteGroups(
+    const n = offerNotes(
         "## What's Changed\n- One by @a in #1\n- Two\n\n**Full Changelog**: v0.1.0...v0.1.1",
         '0.1.1',
         '2026-11-30'
     );
-    ok('notes: items, newest first, footers dropped', n.releaseNotes[0]?.items.join('|') === 'Two|One by @a in #1', n);
+    ok(
+        'notes: a generated body is one release, its footers dropped',
+        n.releaseNotes.length === 1 && n.releaseNotes[0]?.sections[0]?.items.join('|') === 'One by @a in #1|Two',
+        n
+    );
     ok('notes: the offered release is dated', n.releaseNotes[0]?.releasedAt === '2026-11-30');
     ok(
         'notes: a feed entry naming another version is not used',

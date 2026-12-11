@@ -43,6 +43,8 @@ pushes; see [rpf-forge](https://github.com/Quixomatic/rpf-forge)). What the app 
   the new version.
 - **Your shell's environment.** Started from the Start menu, Finder or the Dock, the app asks your shell for `PATH`
   once, so `claude`, `git` and `node` from Homebrew, nvm, npm or `~/.local/bin` are found.
+- **Voice input.** Dictate into the chat composer: Settings › Voice, off by default. The speech engine runs on your
+  computer. Turning it on downloads a speech model from Hugging Face into `speech/models` in the app's data folder.
 - **Logs.** One file a day in the rpf home, `logs/desktop-<date>.log`, kept for 14 days. If the server fails to start
   repeatedly, the window shows a page with Retry, Copy log and Open logs.
 
@@ -129,6 +131,7 @@ Scripts:
 | `pnpm test` | Backend, unit, updater and startup tests |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm mock-update-server` | A local update feed for testing updates |
+| `pnpm notices` | Writes `THIRD_PARTY_NOTICES.txt` from the installed speech engine packages |
 | `pnpm icons` | Renders the app icons |
 
 `bun run scripts/build-desktop-artifact.ts` takes `--platform win|mac|linux`, `--arch`, `--target` (`nsis`, `dmg`,
@@ -145,7 +148,12 @@ it the release the app updates from. Windows is signed with Azure Artifact Signi
 environment, repository variables `AZURE_*`); macOS is signed and notarized once the `APPLE_*` secrets exist. A manual
 run of the workflow on main builds and signs the same way, as workflow artifacts or a draft test prerelease.
 
+The release's notes come from the `CHANGELOG.md` of every package the app ships (`pnpm release-notes <x.y.z>` prints
+them): the version's own changes and those of the four versions before it. The build stops when one of the packages has
+no `## <x.y.z>` section. The app shows the published release's notes in its update offer.
+
 ## License
 
 MIT © TurboForge LLC (see [LICENSE](./LICENSE)). React Portal itself, the ServiceNow application, is a separate
-proprietary product. The bundled libraries keep their own licenses.
+proprietary product. The bundled libraries keep their own licenses ([THIRD_PARTY_NOTICES.txt](./THIRD_PARTY_NOTICES.txt)
+covers the speech engine).

@@ -124,6 +124,7 @@ jobs:
             '@napi-rs/keyring': true
             bun: true
             electron-winstaller: false
+            koffi: false
 
           patchedDependencies:
             app-builder-lib@26.16.1: rpf-desktop/patches/app-builder-lib@26.16.1.patch
@@ -139,6 +140,20 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: pnpm install --no-frozen-lockfile
+
+      # What changed in every package the app ships, from the CHANGELOGs of the repositories checked out above. It runs
+      # before anything is built or signed: a package without a section for this version stops the release here. The
+      # release job has only this repository, so it gets the notes as an artifact.
+      - name: Release notes
+        working-directory: rpf-desktop
+        shell: bash
+        run: bun run scripts/release-notes.ts --out "$RUNNER_TEMP/notes.md"
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'win'
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
 
       # Windows signing credentials: the Azure CLI, logged in with this job's GitHub OIDC token. The TrustedSigning
       # module (used by electron-builder's azureSignOptions and scripts/sign-windows.ps1) finds them through its
@@ -239,6 +254,9 @@ jobs:
         with:
           path: jobs
           pattern: desktop-*
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
       # One feed per platform: same-named manifests of several jobs (two macOS arches) are merged, then every manifest
       # is checked against the files it names.
       - name: Merge the update feed
@@ -263,8 +281,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(node -p "require('./package.json').version")"
-          # This version's CHANGELOG section ("## 1.2.3" up to the next "## ").
-          awk -v v="$version" 'index($0, "## " v) == 1 { f = 1; next } /^## / { if (f) exit } f' CHANGELOG.md > notes.md
+          # notes.md: this version's changes and the four versions before it (scripts/release-notes.ts, from the build
+          # job). The app reads the release body back for its update offer.
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tag="$GITHUB_REF_NAME"
             title="React Portal Forge $version"

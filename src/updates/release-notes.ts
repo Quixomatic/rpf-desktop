@@ -1,24 +1,32 @@
-import type { ReleaseNoteGroup } from './update-machine.ts';
+import { compareVersions } from '@quixomatic/rpf-core/update/update-check.ts';
+import { ITEM_LENGTH_LIMIT, shortenItem, type ReleaseNotes } from '@quixomatic/rpf-core/update/release-notes.ts';
 
 /**
- * Release notes for the update offer. electron-updater hands over a GitHub release body: HTML from the releases Atom
- * feed, or Markdown, and with fullChangelog a list of them. The page shows a few short plain lines per release, so this
- * flattens the markup, drops GitHub's generated boilerplate (headings, "Full Changelog" and compare links, the "New
- * Contributors" section) and caps everything.
+ * Release notes for the update offer. electron-updater hands over the GitHub release's body: HTML from the releases
+ * Atom feed (GitHub's rendering of the Markdown), or Markdown as written, and with fullChangelog a list of bodies.
+ *
+ * Our bodies (scripts/release-notes.ts) hold several versions, the offered one first, each under a heading with its
+ * version and date, with a heading per product part below it. This splits a body back into those versions and sections,
+ * every item one line of inline Markdown (bold, `code`, links) for the page to render. Other bodies still read as one
+ * release: GitHub's generated boilerplate ("What's changed", "Full Changelog" and compare links, the "New
+ * Contributors" section) is dropped.
  */
 
-/** Releases shown at most; the rest are counted. */
-const GROUP_LIMIT = 6;
-/** Items kept per release (the newest ones). */
-const ITEM_LIMIT = 8;
-/** Characters per item, ellipsis included. */
-const ITEM_LENGTH_LIMIT = 220;
+/** Releases kept at most; the rest are counted. */
+const VERSION_LIMIT = 6;
+/** Items kept per release. A cap for a body that isn't ours; our own have fewer. */
+const ITEM_LIMIT = 60;
+/** Characters per item: the notes' own limit, with room for the escapes this adds. */
+const ITEM_LENGTH = ITEM_LENGTH_LIMIT + 40;
 
 /** The few named entities GitHub's feed uses; numeric ones are decoded generically. */
 const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 
-/** Block-level HTML that ends a line. */
-const BLOCK_END = /<\/(?:p|div|li|ul|ol|blockquote|h[1-6])\s*>/gi;
+/** One line of a body: a heading or an item, as inline Markdown. */
+interface Line {
+    heading: boolean;
+    text: string;
+}
 
 /**
  * Decodes `&name;`, `&#123;` and `&#x7b;`. Anything unknown or out of range stays as written.
@@ -34,88 +42,162 @@ function decodeEntities(text: string): string {
 }
 
 /**
- * One release body as plain lines: list items become `- ` lines, headings stay `#` lines (so they can be skipped),
- * emphasis, tags and link targets go.
- * @param body HTML or Markdown
+ * A code span holding the text, whatever backticks are in it.
+ * @param code the code
  */
-function toPlainLines(body: string): string[] {
-    const text = body
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<li(?:\s[^>]*)?>/gi, '\n- ')
-        .replace(/<h([1-6])(?:\s[^>]*)?>/gi, (_m, level: string) => `\n${'#'.repeat(+level)} `)
-        .replace(BLOCK_END, '\n')
-        .replace(/<[^>]+>/g, '')
-        // [label](url) keeps the label.
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-        .replace(/\*\*([^*]+)\*\*/g, '$1');
-    return decodeEntities(text).split('\n');
+function codeSpan(code: string): string {
+    const text = code.replace(/\s+/g, ' ');
+    if (!text.trim()) return '';
+    if (!text.includes('`')) return `\`${text}\``;
+    return `\`\` ${text} \`\``;
+}
+
+/** The opening tags that end the line before them and start a new one. */
+const BLOCK_TAGS = new Set(['p', 'div', 'li', 'ul', 'ol', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+/** Inline tags and their Markdown mark. */
+const MARKS: Record<string, string> = { strong: '**', b: '**', em: '*', i: '*' };
+
+/**
+ * An HTML body's lines, its bold, code and links turned back into Markdown.
+ * @param html GitHub's rendering of a release body
+ */
+function htmlLines(html: string): Line[] {
+    const lines: Line[] = [];
+    let text = '';
+    let heading = false;
+    /** The text of the code element being read, or null outside one. */
+    let code: string | null = null;
+    let href = '';
+    const flush = () => {
+        const line = text.replace(/\s+/g, ' ').trim();
+        if (line) lines.push({ heading, text: line });
+        text = '';
+        heading = false;
+    };
+    for (const m of html.matchAll(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>|[^<]+|</gi)) {
+        const tag = m[2]?.toLowerCase();
+        if (!tag) {
+            const decoded = decodeEntities(m[0]);
+            // Characters GitHub shows as they are must not turn into marks or tags when the page renders the Markdown.
+            if (code !== null) code += decoded;
+            else text += decoded.replace(/[\\`*<[]/g, '\\$&');
+            continue;
+        }
+        const closing = m[1] === '/';
+        if (tag === 'code') {
+            if (!closing) code = '';
+            else if (code !== null) {
+                text += codeSpan(code);
+                code = null;
+            }
+        } else if (tag === 'br') text += ' ';
+        else if (MARKS[tag]) text += MARKS[tag];
+        else if (tag === 'a') {
+            if (!closing) {
+                href = decodeEntities(/\bhref="(https?:\/\/[^"\s()]+)"/i.exec(m[3] ?? '')?.[1] ?? '');
+                if (href) text += '[';
+            } else if (href) {
+                text += `](${href})`;
+                href = '';
+            }
+        } else if (BLOCK_TAGS.has(tag)) {
+            flush();
+            if (!closing && /^h[1-6]$/.test(tag)) heading = true;
+        }
+    }
+    flush();
+    return lines;
 }
 
 /**
- * A line ready to show: list marker and numbering gone, whitespace collapsed.
- * @param line a plain line
+ * A Markdown body's lines: wrapped lines joined, list marks gone.
+ * @param markdown the body as written
  */
-function cleanItem(line: string): string {
-    return line
-        .trim()
-        .replace(/^(?:[-*]\s+)?(?:\d+[.)]\s+)?/, '')
-        .replace(/\s+/g, ' ');
+function markdownLines(markdown: string): Line[] {
+    const lines: Line[] = [];
+    let open = false;
+    for (const raw of markdown.split(/\r?\n/)) {
+        const line = raw.trim().replace(/\s+/g, ' ');
+        const heading = /^#{1,6} (.*)$/.exec(line);
+        const item = /^(?:[-*+]|\d+[.)]) (.*)$/.exec(line);
+        if (!line) open = false;
+        else if (heading) {
+            lines.push({ heading: true, text: heading[1]! });
+            open = false;
+        } else if (open && !item) lines[lines.length - 1]!.text += ` ${line}`;
+        else {
+            lines.push({ heading: false, text: item ? item[1]! : line });
+            open = true;
+        }
+    }
+    return lines;
 }
 
+/** A version heading, with its date when it has one. */
+const VERSION_HEADING = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?: \((\d{4}-\d{2}-\d{2})\))?$/;
+
+/** What a line means for the notes. */
+type LineKind = 'keep' | 'skip' | 'stop';
+
 /**
- * The line without Markdown punctuation, lowercased, to recognize GitHub's generated lines.
- * @param line a cleaned line
+ * Sorts a line: part of the notes, boilerplate to skip, or the start of a part that isn't notes.
+ * @param line the line
  */
-function comparable(line: string): string {
-    return line
+function classify(line: Line): LineKind {
+    const plain = line.text
         .replace(/[*_`#]/g, '')
         .trim()
         .toLowerCase();
-}
-
-/** What a line means for the list. */
-type LineKind = 'item' | 'skip' | 'stop';
-
-/**
- * Sorts a cleaned line: an item, boilerplate to skip, or the start of a section that ends the list.
- * @param line a cleaned line
- */
-function classify(line: string): LineKind {
-    const plain = comparable(line);
-    // GitHub's generated notes end with these; nothing after them is a change.
     if (plain === 'new contributors' || plain === 'full changelog') return 'stop';
-    if (plain === '' || /^#{1,6}\s/.test(line)) return 'skip';
-    if (plain === "what's changed" || plain === 'whats changed') return 'skip';
-    // Compare links in either form; once the link markup is gone, the footer is just "full changelog: a...b".
+    if (plain === '' || plain === "what's changed" || plain === 'whats changed') return 'skip';
+    // Compare links in either form; without its link the footer is just "full changelog: a...b".
     if (plain.startsWith('compare: ') || plain.includes('/compare/')) return 'skip';
     if (/^full changelog: \S+\.\.\.\S+$/.test(plain)) return 'skip';
-    return 'item';
+    return 'keep';
 }
 
 /**
- * Cuts an item to the length limit on a whole character (a dangling half of a surrogate pair would render as junk).
- * @param item the item
+ * Splits a release body into versions and their sections.
+ * @param body HTML or Markdown
+ * @param version the version the body belongs to, for a body without version headings
  */
-function shorten(item: string): string {
-    if (item.length <= ITEM_LENGTH_LIMIT) return item;
-    const cut = item.slice(0, ITEM_LENGTH_LIMIT - 3).replace(/[\ud800-\udbff]$/, '');
-    return `${cut.trimEnd()}...`;
-}
-
-/**
- * One release body's items, newest first (GitHub lists changes oldest first), at most ITEM_LIMIT, plus how many there
- * were in all.
- * @param body the release body
- */
-function itemsOf(body: string): { items: string[]; totalItems: number } {
-    const all: string[] = [];
-    for (const raw of toPlainLines(body)) {
-        const line = cleanItem(raw);
+function versionsOf(body: string, version: string): ReleaseNotes[] {
+    // GitHub's HTML starts with a block element; a Markdown body may name tags anywhere.
+    const lines = /^\s*<[a-z]/i.test(body) ? htmlLines(body) : markdownLines(body);
+    const versioned = lines.some((l) => l.heading && VERSION_HEADING.test(l.text));
+    const out: ReleaseNotes[] = versioned ? [] : [{ version, sections: [], totalItems: 0 }];
+    let stopped = false;
+    let title = '';
+    for (const line of lines) {
+        const heading = line.heading ? VERSION_HEADING.exec(line.text) : null;
+        if (heading) {
+            out.push({
+                version: heading[1]!,
+                ...(heading[2] ? { releasedAt: heading[2] } : {}),
+                sections: [],
+                totalItems: 0,
+            });
+            stopped = false;
+            title = '';
+            continue;
+        }
+        const current = out[out.length - 1];
+        // Before the first version heading (a note about a test build) and after a stop, nothing is a change.
+        if (!current || stopped) continue;
         const kind = classify(line);
-        if (kind === 'stop') break;
-        if (kind === 'item') all.push(shorten(line));
+        if (kind === 'stop') stopped = true;
+        if (kind !== 'keep') continue;
+        if (line.heading) {
+            title = line.text;
+            continue;
+        }
+        current.totalItems++;
+        if (current.totalItems > ITEM_LIMIT) continue;
+        let section = current.sections.find((s) => s.title === title);
+        if (!section) current.sections.push((section = { title, items: [] }));
+        section.items.push(shortenItem(line.text, ITEM_LENGTH));
     }
-    return { items: all.slice(-ITEM_LIMIT).reverse(), totalItems: all.length };
+    return out;
 }
 
 /** electron-updater's per-release entry (fullChangelog). */
@@ -151,31 +233,32 @@ export function notesForOffer(info: { version: string; releaseNotes?: unknown; r
 }
 
 /**
- * The offer's release notes as the page's groups: at most GROUP_LIMIT releases that have something to say, and how
- * many more were left out.
+ * The offer's release notes for the page, newest version first: at most VERSION_LIMIT versions that have something to
+ * say, and how many more were left out.
  * @param releaseNotes electron-updater's notes: one body, or a list of per-release entries
- * @param offeredVersion the offered version (a single body belongs to it)
- * @param releaseDate the feed's date for the offered version
+ * @param offeredVersion the offered version
+ * @param releaseDate the feed's date for the offered version, when the notes don't have one
  */
-export function releaseNoteGroups(
+export function offerNotes(
     releaseNotes: unknown,
     offeredVersion: string,
     releaseDate?: string
-): { releaseNotes: ReleaseNoteGroup[]; omittedReleaseCount: number } {
-    let entries: ReleaseEntry[] = [];
-    if (typeof releaseNotes === 'string') entries = [{ version: offeredVersion, note: releaseNotes }];
-    else if (Array.isArray(releaseNotes)) entries = releaseNotes.filter(isReleaseEntry);
-
-    const groups: ReleaseNoteGroup[] = [];
-    for (const entry of entries) {
-        const { items, totalItems } = itemsOf(entry.note ?? '');
-        if (totalItems === 0) continue;
-        const group: ReleaseNoteGroup = { version: entry.version, items, totalItems };
-        if (entry.version === offeredVersion && releaseDate) group.releasedAt = releaseDate;
-        groups.push(group);
+): { releaseNotes: ReleaseNotes[]; omittedReleaseCount: number } {
+    let found: ReleaseNotes[] = [];
+    if (typeof releaseNotes === 'string') found = versionsOf(releaseNotes, offeredVersion);
+    else if (Array.isArray(releaseNotes)) {
+        // Each release's own body may repeat the versions before it: the first mention of a version is enough.
+        for (const entry of releaseNotes.filter(isReleaseEntry))
+            for (const v of versionsOf(entry.note ?? '', entry.version))
+                if (!found.some((f) => f.version === v.version)) found.push(v);
     }
+    const shown = found
+        .filter((v) => v.totalItems > 0 && compareVersions(v.version, offeredVersion) <= 0)
+        .map((v) =>
+            v.version === offeredVersion && !v.releasedAt && releaseDate ? { ...v, releasedAt: releaseDate } : v
+        );
     return {
-        releaseNotes: groups.slice(0, GROUP_LIMIT),
-        omittedReleaseCount: Math.max(0, groups.length - GROUP_LIMIT),
+        releaseNotes: shown.slice(0, VERSION_LIMIT),
+        omittedReleaseCount: Math.max(0, shown.length - VERSION_LIMIT),
     };
 }

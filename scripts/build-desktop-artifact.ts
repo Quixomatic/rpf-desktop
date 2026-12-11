@@ -10,6 +10,8 @@
  *      as an extra resource (NSIS installs one archive much faster than thousands of loose files);
  *    - macOS / Linux: inside the app at `rpf/`, its packages merged into the app's dependencies (electron-builder
  *      packs them into app.asar and its smart unpack moves native code out);
+ *    both with voice input's engine (transcribe-cpp and koffi, this package's dependencies; Windows x64 and macOS arm64
+ *    only), its native libraries unpacked the same way;
  *    the Agent SDK's bundled Claude Code builds (`@anthropic-ai/claude-agent-sdk-*`) are left out: the app runs the
  *    user's `claude`;
  * 4. runs electron-builder (`--publish never`), checks the Windows payload, copies the artifacts out and prints a size
@@ -103,6 +105,60 @@ export const SIDECAR_IGNORE_GLOBS = [
     '**/*.pdb',
     'bun.lock',
 ] as const;
+/** The packages of voice input's engine: this package's runtime dependencies, pinned exactly. */
+export const VOICE_PACKAGES = ['transcribe-cpp', 'koffi'] as const;
+/** The merged layout's explicit unpack: libraries koffi opens by real path (smart unpack takes only add-ons). */
+export const VOICE_UNPACK_GLOB = '**/node_modules/@transcribe-cpp/**/*.dylib';
+/** The licenses of what voice input adds to the app, shipped in resources/ (scripts/third-party-notices.ts). */
+export const NOTICES_FILE = 'THIRD_PARTY_NOTICES.txt';
+
+/**
+ * The native files voice input needs on a real path, relative to the unpacked folder (`rpf.asar.unpacked` on Windows,
+ * `app.asar.unpacked` on macOS). Empty for a target without voice input (Linux, Intel Macs, Windows on Arm).
+ * @param platform the target OS
+ * @param arch the target CPU
+ */
+export function voiceNativeFiles(platform: Platform, arch: Arch): string[] {
+    if (platform === 'win' && arch === 'x64')
+        return [
+            ...['transcribe', 'ggml', 'ggml-base', 'ggml-cpu-x64', 'ggml-cpu-haswell', 'ggml-vulkan'].map(
+                (name) => `node_modules/@transcribe-cpp/win32-x64-cpu-vulkan/${name}.dll`
+            ),
+            'node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node',
+        ];
+    if (platform === 'mac' && arch === 'arm64')
+        return [
+            ...['transcribe', 'ggml', 'ggml-base', 'ggml-metal'].map(
+                (name) => `node_modules/@transcribe-cpp/darwin-arm64-metal/lib${name}.dylib`
+            ),
+            'node_modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node',
+        ];
+    return [];
+}
+
+/**
+ * Voice input's packages to install for a target, at the versions this package pins (none without voice input).
+ * @param platform the target OS
+ * @param arch the target CPU
+ */
+export function voiceDependencies(platform: Platform, arch: Arch): Record<string, string> {
+    if (!voiceNativeFiles(platform, arch).length) return {};
+    const pinned = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).dependencies;
+    return Object.fromEntries(VOICE_PACKAGES.map((name) => [name, pinned[name]]));
+}
+
+/**
+ * Fails the build when a native file of voice input isn't beside the archive.
+ * @param unpacked the archive's unpacked folder
+ * @param platform the target OS
+ * @param arch the target CPU
+ * @throws naming the missing files
+ */
+export function validateVoiceNatives(unpacked: string, platform: Platform, arch: Arch): void {
+    const missing = voiceNativeFiles(platform, arch).filter((f) => !existsSync(join(unpacked, ...f.split('/'))));
+    if (missing.length) throw new Error(`Voice input's native files aren't unpacked: ${missing.join(', ')}`);
+}
+
 /** The reference app's ceiling on loose files in the Windows payload (NSIS speed). */
 export const WINDOWS_PAYLOAD_FILE_LIMIT = 80;
 /** macOS: the other arch's prebuilds aren't needed in a single-arch app (and macOS 27+ warns about them). */
@@ -207,9 +263,10 @@ export function createBuildConfig(
                           to: '.',
                           filter: [RPF_SIDECAR, `${RPF_SIDECAR}.unpacked/**/*`],
                       },
+                      NOTICES_FILE,
                   ],
               }
-            : {}),
+            : { asarUnpack: [VOICE_UNPACK_GLOB], extraResources: [NOTICES_FILE] }),
         protocols: [{ name: identity.productName, schemes: [identity.scheme] }],
         // The update feed (D5): the public releases-only repo. Writes app-update.yml and latest*.yml; never uploads
         // from here (--publish never). The dev copy has none (null, so electron-builder doesn't guess one from a
@@ -237,6 +294,9 @@ export function createBuildConfig(
             icon: 'icon.png',
             category: 'public.app-category.developer-tools',
             hardenedRuntime: true,
+            // electron-builder's defaults plus the microphone, which the hardened runtime otherwise refuses.
+            entitlements: 'resources/entitlements.mac.plist',
+            entitlementsInherit: 'resources/entitlements.mac.plist',
             extendInfo: {
                 NSLocalNetworkUsageDescription:
                     'React Portal Forge connects to dev servers and devices on your local network for previews and commands you run.',
@@ -245,7 +305,7 @@ export function createBuildConfig(
                 NSCameraUsageDescription:
                     'Commands you run in React Portal Forge terminals and agents may use the camera.',
                 NSMicrophoneUsageDescription:
-                    'Commands you run in React Portal Forge terminals and agents may use the microphone.',
+                    'Voice input turns what you say into text on this Mac. Commands you run in terminals and agents may also use the microphone.',
             },
             // D4: Developer ID signing + notarization in CI (certificate and API key from secrets); unsigned builds turn
             // certificate discovery off through the environment instead (see main()).
@@ -394,8 +454,9 @@ function signWindowsFiles(mode: 'sign' | 'verify', files: string[], listDir: str
 /**
  * Copies rpf's package (what npm publishes, minus the npm self-update helper: the app updates itself) into a folder.
  * @param to the destination
+ * @param voice voice input's packages for the target
  */
-function copyRpfPackage(to: string): void {
+function copyRpfPackage(to: string, voice: Record<string, string>): void {
     mkdirSync(to, { recursive: true });
     for (const name of ['dist', 'skills', 'examples', 'assets', 'package.json', 'LICENSE', 'README.md'])
         if (existsSync(join(RPF, name)))
@@ -403,10 +464,10 @@ function copyRpfPackage(to: string): void {
                 recursive: true,
                 filter: (src) => !src.endsWith('.map') && !src.endsWith(`${sep}update-helper.mjs`),
             });
-    // What gets installed: rpf's runtime dependencies plus the Forge add-on's (its native PTY, the Agent SDK). The
-    // workspace's devDependencies (workspace:* links) are build-time only.
+    // What gets installed: rpf's runtime dependencies plus the Forge add-on's (its native PTY, the Agent SDK) and voice
+    // input's engine, which is this app's own dependency (npm rpf-forge doesn't have it). The workspace's devDependencies (workspace:* links) are build-time only.
     const pkg = JSON.parse(readFileSync(join(to, 'package.json'), 'utf8'));
-    pkg.dependencies = { ...pkg.dependencies, ...forgeDependencies() };
+    pkg.dependencies = { ...pkg.dependencies, ...forgeDependencies(), ...voice };
     delete pkg.devDependencies;
     writeFileSync(join(to, 'package.json'), JSON.stringify(pkg, null, 4) + '\n');
 }
@@ -525,6 +586,8 @@ export function validateWindowsPayload(unpackedDir: string, arch: Arch): string[
     const unpacked = unpackedEntries(getRawHeader(asarPath).header).sort();
     const missing = unpacked.filter((f) => !existsSync(join(resources, `${RPF_SIDECAR}.unpacked`, ...f.split('/'))));
     if (missing.length) throw new Error(`Unpacked native files are missing: ${missing.join(', ')}`);
+    validateVoiceNatives(`${asarPath}.unpacked`, 'win', arch);
+    if (!existsSync(join(resources, NOTICES_FILE))) throw new Error(`${NOTICES_FILE} is missing from ${resources}`);
     const required = [
         `node_modules/@esbuild/win32-${arch}/esbuild.exe`,
         `node_modules/@lydell/node-pty-win32-${arch}/conpty.node`,
@@ -538,6 +601,22 @@ export function validateWindowsPayload(unpackedDir: string, arch: Arch): string[
     if (files > WINDOWS_PAYLOAD_FILE_LIMIT)
         throw new Error(`The Windows payload has ${files} loose files (limit ${WINDOWS_PAYLOAD_FILE_LIMIT}).`);
     return unpacked;
+}
+
+/**
+ * The app's resources folder in electron-builder's unpacked output (merged layout).
+ * @param dist electron-builder's output folder
+ * @returns the folder holding app.asar, or undefined when there is no unpacked output
+ */
+function mergedResources(dist: string): string | undefined {
+    for (const name of readdirSync(dist)) {
+        const dir = join(dist, name);
+        if (!/^mac(-|$)|-unpacked$/.test(name) || !statSync(dir).isDirectory()) continue;
+        const bundle = readdirSync(dir).find((n) => n.endsWith('.app'));
+        const resources = bundle ? join(dir, bundle, 'Contents', 'Resources') : join(dir, 'resources');
+        if (existsSync(join(resources, 'app.asar'))) return resources;
+    }
+    return undefined;
 }
 
 /** The script. */
@@ -616,15 +695,17 @@ async function main(): Promise<void> {
         filter: (src) => !src.endsWith('.map'),
     });
     cpSync(join(ROOT, 'resources'), join(app, 'resources'), { recursive: true });
+    cpSync(join(ROOT, NOTICES_FILE), join(app, NOTICES_FILE));
     writeFileSync(
         join(app, 'resources', 'installer.nsh'),
         installerInclude(readFileSync(join(ROOT, 'resources', 'installer.nsh'), 'utf8'), identity)
     );
 
+    const voice = voiceDependencies(platform, arch);
     let dependencies: Record<string, string> = {};
     if (layout === 'sidecar') {
         const sidecar = join(stageRoot, 'rpf');
-        copyRpfPackage(sidecar);
+        copyRpfPackage(sidecar, voice);
         installProduction(sidecar, platform, arch, false);
         copyForgePackage(join(sidecar, 'node_modules'));
         await packSidecar(sidecar, join(app, 'prod-resources', 'rpf', RPF_SIDECAR));
@@ -641,9 +722,9 @@ async function main(): Promise<void> {
             `[desktop-artifact] Packed ${RPF_SIDECAR} (${mb(statSync(join(app, 'prod-resources', 'rpf', RPF_SIDECAR)).size)})`
         );
     } else {
-        copyRpfPackage(join(app, 'rpf'));
-        // The app's package.json is the one installed from: rpf's dependencies plus the Forge add-on's.
-        dependencies = { ...rpfPkg.dependencies, ...forgeDependencies() };
+        copyRpfPackage(join(app, 'rpf'), voice);
+        // The app's package.json is the one installed from: rpf's dependencies, the Forge add-on's and voice input's.
+        dependencies = { ...rpfPkg.dependencies, ...forgeDependencies(), ...voice };
     }
 
     const stagePkg = {
@@ -724,6 +805,11 @@ async function main(): Promise<void> {
     let unpackedList: string[] = [];
     if (platform === 'win' && unpackedDir && layout === 'sidecar')
         unpackedList = validateWindowsPayload(unpackedDir, arch);
+    if (layout === 'merged') {
+        // electron-builder's app folder: <os>-unpacked, or mac-<arch> with the .app bundle inside.
+        const resources = mergedResources(dist);
+        if (resources) validateVoiceNatives(join(resources, 'app.asar.unpacked'), platform, arch);
+    }
     // A signed build ships nothing unsigned: every code file of the app (sidecar natives included) and the installer.
     if (signed && platform === 'win') {
         const installers = readdirSync(dist)

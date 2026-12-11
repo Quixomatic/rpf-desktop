@@ -25,6 +25,12 @@ export interface DesktopLayout {
      * `.asar.unpacked` by itself): passed as ESBUILD_BINARY_PATH. Undefined unpackaged, where esbuild finds its own.
      */
     esbuildBinary?: string;
+    /**
+     * The folder whose `node_modules` holds voice input's engine (transcribe-cpp and koffi, this app's own
+     * dependencies): the Forge server loads it from here (RPFORGE_SPEECH_RUNTIME). Packaged, it sits beside rpf's
+     * packages, with its native files unpacked like theirs.
+     */
+    speechRuntime: string;
 }
 
 /** What the layout depends on (Electron's app paths, or a test's). */
@@ -68,15 +74,22 @@ export function esbuildBinaryIn(nodeModules: string, platform: NodeJS.Platform, 
  * @returns where rpf and its native parts are
  */
 export function resolveLayout(i: LayoutInput): DesktopLayout {
+    // devDir is dist-electron/, in this package.
+    const devRuntime = resolve(i.devDir, '..');
     if (i.rpfOverride) {
         const entry = resolve(i.rpfOverride);
         const rpfRoot = resolve(entry, '..', '..');
-        return { rpfRoot, entry, nodeModules: join(rpfRoot, 'node_modules') };
+        return { rpfRoot, entry, nodeModules: join(rpfRoot, 'node_modules'), speechRuntime: devRuntime };
     }
     if (!i.packaged) {
-        // devDir is dist-electron/: the workspace sibling rpf-cli (it finds rpf-forge through the workspace links).
+        // The workspace sibling rpf-cli (it finds rpf-forge through the workspace links).
         const rpfRoot = resolve(i.devDir, '..', '..', 'rpf-cli');
-        return { rpfRoot, entry: join(rpfRoot, 'dist', 'cli.mjs'), nodeModules: join(rpfRoot, 'node_modules') };
+        return {
+            rpfRoot,
+            entry: join(rpfRoot, 'dist', 'cli.mjs'),
+            nodeModules: join(rpfRoot, 'node_modules'),
+            speechRuntime: devRuntime,
+        };
     }
     const sidecar = i.platform === 'win32';
     const rpfRoot = sidecar ? join(i.resourcesPath, 'rpf.asar') : join(i.appPath, 'rpf');
@@ -86,5 +99,6 @@ export function resolveLayout(i: LayoutInput): DesktopLayout {
         entry: join(rpfRoot, 'dist', 'cli.mjs'),
         nodeModules,
         esbuildBinary: unpackedPath(esbuildBinaryIn(nodeModules, i.platform, i.arch)),
+        speechRuntime: sidecar ? rpfRoot : i.appPath,
     };
 }

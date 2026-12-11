@@ -10,7 +10,9 @@ import {
     screen,
     shell,
     session,
+    systemPreferences,
     type IpcMainInvokeEvent,
+    type MediaAccessPermissionRequest,
 } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -227,8 +229,13 @@ function createWindow(): BrowserWindow {
         return { action: 'deny' };
     });
     // Chromium asks before handing a link to an OS protocol handler, and allows it when nothing answers: external
-    // links go through openExternal only.
-    w.webContents.session.setPermissionRequestHandler((_c, permission, cb) => cb(permission !== 'openExternal'));
+    // links go through openExternal only. macOS asks the person about the microphone once, before voice input records.
+    w.webContents.session.setPermissionRequestHandler((_c, permission, cb, details) => {
+        const audio = permission === 'media' && (details as MediaAccessPermissionRequest).mediaTypes?.includes('audio');
+        if (audio && process.platform === 'darwin')
+            void systemPreferences.askForMediaAccess('microphone').then(cb, () => cb(false));
+        else cb(permission !== 'openExternal');
+    });
     w.webContents.on('render-process-gone', (_e, details) => {
         log.write(`window: the page's process ended (${details.reason}); reloading`);
         if (details.reason !== 'clean-exit' && !w.isDestroyed()) w.webContents.reload();
@@ -731,6 +738,9 @@ async function boot(): Promise<void> {
             // for the official app even when the user's shell has it.
             RPFORGE_IDENTITY: IDENTITY.kind === 'dev' ? 'dev' : undefined,
             ...(layout.esbuildBinary ? { ESBUILD_BINARY_PATH: layout.esbuildBinary } : {}),
+            // Voice input: the engine this app carries, and where its models are installed (this copy's profile).
+            RPFORGE_SPEECH_RUNTIME: layout.speechRuntime,
+            RPFORGE_USER_DATA: app.getPath('userData'),
         },
         // Forge's Settings › About shows this (with the copy's badge); the updater keeps the real version.
         bootstrap: { appVersion: APP_VERSION_LABEL },

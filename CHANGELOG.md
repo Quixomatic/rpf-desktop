@@ -5,6 +5,18 @@ every release round gives all of them the same version.
 
 ## 1.0.11 (unreleased)
 
+- **Voice input.** The app now carries the speech engine behind Forge's new voice input (Settings › Voice, off by
+  default): dictate into the chat composer, and your speech is turned into text on this computer. The installed app
+  grows by about 55 MB of native libraries, signed like its other files. Speech models are downloaded only when you turn
+  voice input on, into the app's own data folder. Windows x64 and Macs with Apple silicon.
+- `THIRD_PARTY_NOTICES.txt` in the app's `resources` folder has the licenses of the speech engine's libraries.
+  `pnpm notices` writes it from the installed packages.
+- The build fails when a native file of the speech engine is missing beside its archive, and macOS builds ask for the
+  microphone permission.
+- **Release notes cover everything in the app.** A release on GitHub, and the app's update offer, list the changes of
+  Forge, the CLI and MCP server, the preview and the app itself, with the four versions before; until now they had only
+  this package's own lines. The release build stops when a package has no changelog section for the version.
+
 ## 1.0.10 (2026-12-09)
 
 - **Updates no longer run an unknown "old-uninstaller.exe" from your temp folder.** Every update runs the previous

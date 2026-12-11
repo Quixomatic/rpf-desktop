@@ -1,3 +1,5 @@
+import type { ReleaseNotes } from '@quixomatic/rpf-core/update/release-notes.ts';
+
 /**
  * What the desktop updater shows, and how each thing that happens to it changes that (.plans/forge-desktop.md §4.7,
  * D5). Pure data in, data out: desktop-updates.ts feeds it events and sends the result to the window, and
@@ -33,17 +35,6 @@ export const UPDATE_PHASES = [
 /** One of UPDATE_PHASES. */
 export type UpdatePhase = (typeof UPDATE_PHASES)[number];
 
-/** One release's notes, already reduced to short plain-text items (release-notes.ts). */
-export interface ReleaseNoteGroup {
-    version: string;
-    /** Newest first, at most a handful. */
-    items: string[];
-    /** How many items the release had before trimming. */
-    totalItems: number;
-    /** Only the offered release carries a date (the feed dates nothing else). */
-    releasedAt?: string;
-}
-
 /** Everything the window needs to draw the update pill and the About section. */
 export interface UpdateState {
     // Identity of this install.
@@ -62,7 +53,8 @@ export interface UpdateState {
     availableVersion: string | null;
     downloadedVersion: string | null;
     downloadPercent: number | null;
-    releaseNotes: ReleaseNoteGroup[];
+    /** The offered version's notes and those of the versions before it (release-notes.ts), newest first. */
+    releaseNotes: ReleaseNotes[];
     omittedReleaseCount: number;
 
     // The last problem, if the current phase came from one.
@@ -97,7 +89,7 @@ export interface InstallRecord {
 export type UpdateEvent =
     | { kind: 'check-started'; at: string }
     | { kind: 'check-failed'; at: string; message: string }
-    | { kind: 'offered'; at: string; version: string; notes?: ReleaseNoteGroup[]; omitted?: number }
+    | { kind: 'offered'; at: string; version: string; notes?: ReleaseNotes[]; omitted?: number }
     | { kind: 'nothing-newer'; at: string }
     | { kind: 'download-started' }
     | { kind: 'download-progress'; percent: number }

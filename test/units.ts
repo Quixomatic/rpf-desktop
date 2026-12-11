@@ -397,7 +397,7 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
     );
     const mac = createBuildConfig('mac', 'dmg', '0.1.0', false, 'arm64') as any;
     ok('config (macOS): DMG + zip (zip feeds updates)', mac.mac.target.join() === 'dmg,zip' && !!mac.dmg);
-    ok('config (macOS): merged layout, smart unpack on', !mac.extraResources && !mac.asar);
+    ok('config (macOS): merged layout, smart unpack on', !JSON.stringify(mac).includes('rpf.asar') && !mac.asar);
     ok(
         "config (macOS): the other arch's prebuilds out",
         mac.files.some((f: string) => f.includes('darwin-x64'))
