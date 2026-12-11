@@ -8,7 +8,7 @@ every release round gives all of them the same version.
 - **Voice input.** The app now carries the speech engine behind Forge's new voice input (Settings › Voice, off by
   default): dictate into the chat composer, and your speech is turned into text on this computer. The installed app
   grows by about 55 MB of native libraries, signed like its other files. Speech models are downloaded only when you turn
-  voice input on, into the app's own data folder. Windows x64 and Macs with Apple silicon.
+  voice input on, into the app's own data folder. Windows x64.
 - `THIRD_PARTY_NOTICES.txt` in the app's `resources` folder has the licenses of the speech engine's libraries.
   `pnpm notices` writes it from the installed packages.
 - The build fails when a native file of the speech engine is missing beside its archive, and macOS builds ask for the
