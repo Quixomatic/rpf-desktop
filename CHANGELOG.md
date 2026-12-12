@@ -3,6 +3,11 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.13 (unreleased)
+
+- Lockstep release with the other rpf packages: the bundled CLI, MCP server and Forge pick applications by id, with
+  global applications and plain Global supported.
+
 ## 1.0.12 (2026-12-11)
 
 - Tests: the server manager's waits end with their event, so a slow machine no longer fails them.
