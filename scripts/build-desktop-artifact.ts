@@ -241,10 +241,27 @@ export function createBuildConfig(
         artifactName: `${ARTIFACT_STEM}-\${version}-\${arch}.\${ext}`,
         copyright: `Copyright © ${new Date().getFullYear()} ${APP_IDENTITY.author}`,
         electronLanguages: ['en-US'],
-        // runAsNode stays on: the app runs its server and the server's `rpf mcp` children by running this binary as
-        // Node. That mode still accepts inspector flags, so those are off.
+        // Every switch the fuses tool can name, set on purpose (security audit L7). With runAsNode on they are
+        // hygiene and catch damaged files; they don't stop someone who can already start or replace this binary.
         electronFuses: {
+            // On: the app runs its server, the server's `rpf mcp` children and the speech worker by running this binary
+            // as Node.
+            runAsNode: true,
+            // The app's main process takes no inspector flags. Node mode ignores this fuse and still takes them.
             enableNodeCliInspectArguments: false,
+            // On: the same fuse also covers NODE_EXTRA_CA_CERTS, which networks with a private CA need (shell-env.ts).
+            enableNodeOptionsEnvironmentVariable: true,
+            // app.asar and rpf.asar must match the hashes electron-builder writes into the binary. Native files unpacked
+            // beside them aren't covered (they're signed). Electron has no such check on Linux.
+            enableEmbeddedAsarIntegrityValidation: platform !== 'linux',
+            // No loose `app` folder in resources is picked up instead of app.asar.
+            onlyLoadAppFromAsar: true,
+            // The app shows http://127.0.0.1 and data: pages, never file: ones.
+            grantFileProtocolExtraPrivileges: false,
+            // Off: Forge's cookies last one run and are set again at every start, and turning it on can't be undone.
+            enableCookieEncryption: false,
+            // Off: it needs a snapshot file this build doesn't have.
+            loadBrowserProcessSpecificV8Snapshot: false,
             // Nothing signs an unsigned macOS build after the fuse flip, which voids its ad hoc signature.
             resetAdHocDarwinSignature: platform === 'mac' && !signed,
         },
