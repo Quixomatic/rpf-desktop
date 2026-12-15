@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.14 (unreleased)
+## 1.0.14 (2026-12-15)
 
 - **Links that open a folder ask first.** An `rpforge://open` link to a folder Forge doesn't have yet shows the folder
   and opens it only when you say so; Cancel is the default. Projects you already have open as before. Network folders and
