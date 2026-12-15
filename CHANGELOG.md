@@ -3,7 +3,7 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
-## 1.0.15 (unreleased)
+## 1.0.15 (2026-12-15)
 
 - Forge 1.0.15 inside: the app's page has a Content-Security-Policy, and git and Prettier run nothing a project's own
   settings name.
