@@ -3,6 +3,18 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.14 (unreleased)
+
+- **Links that open a folder ask first.** An `rpforge://open` link to a folder Forge doesn't have yet shows the folder
+  and opens it only when you say so; Cancel is the default. Projects you already have open as before. Network folders and
+  device paths are never opened from a link, and are refused before anything looks at them. To work in a network folder,
+  open it yourself with Open folder or `rpf forge`.
+- **The window grants only the permissions Forge uses**: the clipboard for the Copy buttons and the microphone for voice
+  input, for Forge's own page. Everything else, and everything a previewed portal asks for, is refused (the desktop log
+  names what was). On macOS the microphone question appears only for voice input.
+- **The app checks its own archives at start** (Windows and macOS): if `app.asar` or `rpf.asar` was damaged or changed,
+  it stops instead of running it. The app loads only from its archive, and `file:` pages get no extra rights.
+
 ## 1.0.13 (2026-12-12)
 
 - Lockstep release with the other rpf packages: the bundled CLI, MCP server and Forge pick applications by id, with

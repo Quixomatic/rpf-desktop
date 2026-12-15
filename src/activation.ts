@@ -1,4 +1,4 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, posix, win32 } from 'node:path';
 import { APP_IDENTITY } from './config.ts';
 
 /**
@@ -6,7 +6,9 @@ import { APP_IDENTITY } from './config.ts';
  * the app, or reaches the running one (Windows/Linux: the second launch's argv, through the single-instance lock;
  * macOS: `open-url`, which can fire before the app is ready, so links queue until the server is).
  *
- * - `rpforge://open?dir=<absolute folder>`: open (and register) a project, then focus the window on it;
+ * - `rpforge://open?dir=<absolute folder>`: open (and register) a project, then focus the window on it. Any web page
+ *   can make one, and Forge works in the folders it opens (git, a preview server), so decideOpenLink judges the folder
+ *   first: never one on the network, and a new one only when the person says so;
  * - `rpforge://focus` (or `rpforge://`, `rpforge://enter`): bring the window forward, optionally at `?path=/p/<id>`.
  *
  * Electron-free: parsing is tested on its own.
@@ -43,6 +45,102 @@ export function parseDeepLink(raw: string, scheme: string = APP_IDENTITY.scheme)
         return { kind: 'focus', path };
     }
     return null;
+}
+
+/** Where a link's folder is, as far as its text tells. */
+export type LinkFolderKind = 'local' | 'network' | 'device';
+
+/** Characters Windows allows in no file or folder name (a drive's colon aside). */
+// eslint-disable-next-line no-control-regex
+const WINDOWS_NEVER_IN_NAMES = /[<>:"|?*\u0000-\u001f]/;
+/** Where macOS and Linux mount a server's folder the moment something looks at it. */
+const POSIX_AUTOMOUNTS = /^\/(?:System\/Volumes\/Data\/)?(?:net|network)(?:\/|$)/i;
+
+/**
+ * Where a link's folder is, judged from its text alone: not even whether it exists is looked up, since on Windows
+ * looking at `\\server\share` already connects to that server, and may sign in to it.
+ *
+ * The path is normalized first (`//server/share` and `/\server/share` are the same place as `\\server\share`). On
+ * Windows only a plain drive path is local; whatever still starts with two backslashes is a server, WSL's
+ * `\\wsl.localhost` included, or a device path. A mapped drive looks local: the person made that connection, and a new
+ * folder is asked about anyway.
+ * @param dir an absolute folder
+ * @param platform the OS
+ * @returns the kind, and the normalized path to use from here on (what was judged is what gets opened)
+ */
+export function linkFolder(
+    dir: string,
+    platform: NodeJS.Platform = process.platform
+): { kind: LinkFolderKind; path: string } {
+    if (platform !== 'win32') {
+        const path = posix.resolve(dir);
+        if (/^\/(?:dev|proc|sys)(?:\/|$)/.test(path)) return { kind: 'device', path };
+        return { kind: POSIX_AUTOMOUNTS.test(path) ? 'network' : 'local', path };
+    }
+    const path = win32.resolve(dir);
+    if (/^\\\\[?.](?:\\|$)/.test(path)) return { kind: 'device', path };
+    if (path.startsWith('\\\\')) return { kind: 'network', path };
+    return { kind: /^[a-z]:\\/i.test(path) && !WINDOWS_NEVER_IN_NAMES.test(path.slice(2)) ? 'local' : 'device', path };
+}
+
+/**
+ * Whether two paths are the same folder by their text (Windows and macOS ignore case).
+ * @param a a normalized absolute path
+ * @param b another path
+ * @param platform the OS
+ */
+function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+    const norm = (p: string) => {
+        const r = (platform === 'win32' ? win32 : posix).resolve(p);
+        return platform === 'linux' ? r : r.toLowerCase();
+    };
+    return norm(a) === norm(b);
+}
+
+/** What happened to an `open` link. */
+export type OpenLinkOutcome = 'refused' | 'cancelled' | 'opened';
+
+/**
+ * Decides an `open` link and acts on it. The folder isn't touched before `open` is called: not by this, and not by
+ * Forge's server, which only hears of the folder through `open`.
+ * @param dir the link's folder
+ * @param act.known the folders of the projects Forge already has, as text
+ * @param act.refuse tells the person why a network or device folder isn't opened
+ * @param act.ask asks the person about a folder Forge doesn't know; true opens it
+ * @param act.open opens the folder
+ * @param platform the OS
+ */
+export async function decideOpenLink(
+    dir: string,
+    act: {
+        known: () => readonly string[];
+        refuse: (path: string, kind: 'network' | 'device') => Promise<void> | void;
+        ask: (path: string) => Promise<boolean>;
+        open: (path: string) => Promise<void>;
+    },
+    platform: NodeJS.Platform = process.platform
+): Promise<OpenLinkOutcome> {
+    const { kind, path } = linkFolder(dir, platform);
+    if (kind !== 'local') {
+        await act.refuse(path, kind);
+        return 'refused';
+    }
+    // A known project opens under the path it's registered with: a project's id comes from its spelling.
+    const known = act.known().find((p) => samePath(path, p, platform));
+    if (known === undefined && !(await act.ask(path))) return 'cancelled';
+    await act.open(known ?? path);
+    return 'opened';
+}
+
+/**
+ * A link's folder as a message or the log shows it: one line, of a length a dialog can hold.
+ * @param path the folder
+ */
+export function shownPath(path: string): string {
+    // Control and text-direction characters could make the path read as another one.
+    // eslint-disable-next-line no-control-regex
+    const plain = path.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, '\ufffd');
+    return plain.length > 400 ? `${plain.slice(0, 200)} … ${plain.slice(-190)}` : plain;
 }
 
 /**

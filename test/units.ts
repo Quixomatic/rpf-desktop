@@ -1,5 +1,6 @@
 /**
- * The desktop app's Electron-free logic: deep links (activation.ts), window state (window-state.ts), shell
+ * The desktop app's Electron-free logic: the window's permissions (permissions.ts), deep links and the folders they may
+ * open (activation.ts), window state (window-state.ts), shell
  * environment discovery (shell-env.ts, with a stand-in shell), the log's retention (logs.ts), the menu template
  * (menu.ts), the packaged layout (environment.ts), the child's environment (backend.ts mergeEnv), the
  * electron-builder config (scripts/build-desktop-artifact.ts) and the release's update feed merge
@@ -7,14 +8,24 @@
  *
  *   bun run test/units.ts
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DeepLinkQueue, findDeepLinkArg, parseDeepLink, type DeepLink } from '#src/activation.ts';
+import {
+    decideOpenLink,
+    DeepLinkQueue,
+    findDeepLinkArg,
+    linkFolder,
+    parseDeepLink,
+    shownPath,
+    type DeepLink,
+} from '#src/activation.ts';
 import { mergeEnv } from '#src/backend.ts';
 import { esbuildBinaryIn, resolveLayout, unpackedPath } from '#src/environment.ts';
 import { logFileName, openDesktopLog, staleLogs } from '#src/logs.ts';
 import { buildMenuTemplate, nextZoomLevel, type MenuHandlers } from '#src/menu.ts';
+import { originOf, permissionAllowed } from '#src/permissions.ts';
 import { errorPage, esc, loadingPage, windowTitle } from '#src/pages.ts';
 import {
     discoverShellEnv,
@@ -60,6 +71,160 @@ function ok(label: string, cond: unknown, detail?: unknown): void {
 }
 const TMP = mkdtempSync(join(tmpdir(), 'forge-desktop-units-'));
 const abs = process.platform === 'win32' ? 'C:\\Users\\me\\proj' : '/home/me/proj';
+
+// ---- permissions
+{
+    const forge = 'http://127.0.0.1:4100/p/x';
+    const ask = (permission: string, over: object = {}) =>
+        permissionAllowed({ permission, origin: 'http://127.0.0.1:4100/', mainFrame: true, ...over }, forge);
+    ok("permissions: Forge's page copies and records", ask('clipboard-sanitized-write') && ask('media', { media: ['audio'] }));
+    ok(
+        'permissions: no camera, camera with sound, or screen capture',
+        !ask('media', { media: ['video'] }) &&
+            !ask('media', { media: ['audio', 'video'] }) &&
+            !ask('media', { media: [] }) &&
+            !ask('media')
+    );
+    ok(
+        'permissions: everything else is refused',
+        [
+            'clipboard-read',
+            'notifications',
+            'geolocation',
+            'persistent-storage',
+            'local-fonts',
+            'openExternal',
+            'display-capture',
+            'fullscreen',
+            'unknown',
+        ].every((p) => !ask(p))
+    );
+    ok(
+        "permissions: the Preview's port, localhost and frames are not Forge's page",
+        !ask('clipboard-sanitized-write', { origin: 'http://127.0.0.1:4200/' }) &&
+            !ask('clipboard-sanitized-write', { origin: 'http://localhost:4100/' }) &&
+            !ask('clipboard-sanitized-write', { mainFrame: false })
+    );
+    ok(
+        'permissions: opaque and missing origins match nothing, not even each other',
+        originOf('data:text/html,x') === null &&
+            !permissionAllowed({ permission: 'clipboard-sanitized-write', origin: 'data:,', mainFrame: true }, 'data:,') &&
+            !permissionAllowed({ permission: 'clipboard-sanitized-write', mainFrame: true }, null)
+    );
+}
+
+// ---- a link's folder: judged from the text
+{
+    const kinds: [string, string, string][] = [
+        ['\\\\srv.invalid\\share\\p', 'network', '\\\\srv.invalid\\share\\p'],
+        ['//srv.invalid/share/p', 'network', '\\\\srv.invalid\\share\\p'],
+        ['/\\srv.invalid\\share\\p', 'network', '\\\\srv.invalid\\share\\p'],
+        ['\\/srv.invalid/share/p', 'network', '\\\\srv.invalid\\share\\p'],
+        ['\\\\srv.invalid@80\\dav\\p', 'network', '\\\\srv.invalid@80\\dav\\p'],
+        ['\\\\127.0.0.1\\c$\\p', 'network', '\\\\127.0.0.1\\c$\\p'],
+        ['\\\\wsl.localhost\\Ubuntu\\home', 'network', '\\\\wsl.localhost\\Ubuntu\\home'],
+        ['\\\\wsl$\\Ubuntu\\home', 'network', '\\\\wsl$\\Ubuntu\\home'],
+        ['\\\\?\\UNC\\srv.invalid\\share', 'device', ''],
+        ['//?/UNC/srv.invalid/share', 'device', ''],
+        ['\\\\.\\UNC\\srv.invalid\\share', 'device', ''],
+        ['\\\\?\\C:\\x', 'device', ''],
+        ['\\\\.\\C:\\x', 'device', ''],
+        ['\\\\.\\pipe\\x', 'device', ''],
+        ['\\??\\UNC\\srv.invalid\\share', 'device', ''],
+        ['C:\\a\\b:stream', 'device', ''],
+        ['C:\\a\\*', 'device', ''],
+        ['C:\\a\\..\\b', 'local', 'C:\\b'],
+        ['Z:/mapped/p', 'local', 'Z:\\mapped\\p'],
+    ];
+    for (const [dir, kind, path] of kinds) {
+        const r = linkFolder(dir, 'win32');
+        ok(`folder (windows): ${dir} is ${kind}`, r.kind === kind && (!path || r.path === path), r);
+    }
+    const posixKinds: [string, string][] = [
+        ['/home/me/p', 'local'],
+        ['//srv/share', 'local'],
+        ['/net/srv.invalid/share', 'network'],
+        ['/home/../net/srv.invalid/x', 'network'],
+        ['/Network/Servers/x', 'network'],
+        ['/System/Volumes/Data/net/srv.invalid', 'network'],
+        ['/network-notes', 'local'],
+        ['/dev/fd', 'device'],
+        ['/proc/self/cwd', 'device'],
+    ];
+    for (const [dir, kind] of posixKinds)
+        ok(`folder (macOS, Linux): ${dir} is ${kind}`, linkFolder(dir, 'darwin').kind === kind, linkFolder(dir, 'darwin'));
+
+    /** Runs a link against a Forge with one project, recording what it did. */
+    const decide = async (dir: string, answer = false) => {
+        const did: string[] = [];
+        const outcome = await decideOpenLink(
+            dir,
+            {
+                known: () => ['C:\\Work\\HR', '\\\\nas.invalid\\work\\p'],
+                refuse: (p) => void did.push(`refuse ${p}`),
+                ask: async (p) => (did.push(`ask ${p}`), answer),
+                open: async (p) => void did.push(`open ${p}`),
+            },
+            'win32'
+        );
+        return [outcome, ...did].join('; ');
+    };
+    const unopened = [];
+    for (const [dir, kind] of kinds) if (kind !== 'local') unopened.push(await decide(dir, true));
+    ok('open link: network and device folders are refused, with no question', unopened.every((d) => /^refused; refuse [^;]*$/.test(d)), unopened);
+    const nas = await decide('\\\\nas.invalid\\work\\p', true);
+    ok('open link: a network folder is refused even when it is a project', nas.startsWith('refused; refuse'), nas);
+    ok('open link: a new folder asks, and Cancel opens nothing', (await decide('C:\\new')) === 'cancelled; ask C:\\new');
+    ok('open link: a new folder opens on yes', (await decide('C:\\new', true)) === 'opened; ask C:\\new; open C:\\new');
+    const hr = await decide('c:/work/x/../hr/');
+    ok('open link: a project opens without a question, as it is registered', hr === 'opened; open C:\\Work\\HR', hr);
+    ok(
+        'open link: a path is shown on one line, with nothing hidden in it',
+        shownPath('C:\\a\r\n\u202eb') === 'C:\\a\ufffd\ufffd\ufffdb' && shownPath('C:\\' + 'x'.repeat(5000)).length < 400
+    );
+
+    // No file call before the decision: every function of node:fs, node:fs/promises and child_process records its
+    // arguments in a process of its own, where the whole table is refused and an unknown folder is cancelled.
+    const dirs = [...kinds.map(([dir]) => dir), 'C:\\new'];
+    const code = `
+        const { syncBuiltinESMExports } = require('node:module');
+        const calls = [];
+        for (const m of ['node:fs', 'node:fs/promises', 'node:child_process', 'node:net']) {
+            const lib = require(m);
+            for (const k of Object.keys(lib))
+                if (typeof lib[k] === 'function' && !/^[A-Z]/.test(k)) {
+                    const real = lib[k];
+                    lib[k] = function (...a) {
+                        calls.push(k + ' ' + String(a[0]));
+                        return real.apply(this, a);
+                    };
+                }
+        }
+        syncBuiltinESMExports();
+        import(process.env.ACTIVATION).then(async ({ decideOpenLink }) => {
+            require('node:fs').existsSync('control');
+            const before = calls.length;
+            let opened = 0;
+            for (const dir of JSON.parse(process.env.DIRS))
+                await decideOpenLink(dir, { known: () => [], refuse() {}, ask: async () => false, open: async () => { opened++; } }, 'win32');
+            console.log(JSON.stringify({ control: before > 0, during: calls.slice(before), opened }));
+        });`;
+    const file = join(TMP, 'no-file-calls.cjs');
+    writeFileSync(file, code);
+    const r = spawnSync('node', ['--experimental-transform-types', '--no-warnings', file], {
+        encoding: 'utf8',
+        env: {
+            ...process.env,
+            ACTIVATION: new URL('../src/activation.ts', import.meta.url).href,
+            DIRS: JSON.stringify(dirs),
+        },
+    });
+    const seen = JSON.parse(r.stdout.trim().split('\n').pop() || 'null');
+    ok('open link: no file, process or network call before the decision', seen?.control && seen.during.length === 0 && seen.opened === 0, {
+        seen,
+        stderr: r.stderr,
+    });
+}
 
 // ---- deep links
 ok(
@@ -369,8 +534,20 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
     );
     ok('config (windows): unsigned has no signing options', !win.win.azureSignOptions);
     ok(
-        'config: inspect arguments fused off, runAsNode left on',
-        win.electronFuses.enableNodeCliInspectArguments === false && !('runAsNode' in win.electronFuses)
+        'config (windows): every fuse set on purpose, runAsNode and NODE_EXTRA_CA_CERTS left on',
+        JSON.stringify(win.electronFuses) ===
+            JSON.stringify({
+                runAsNode: true,
+                enableNodeCliInspectArguments: false,
+                enableNodeOptionsEnvironmentVariable: true,
+                enableEmbeddedAsarIntegrityValidation: true,
+                onlyLoadAppFromAsar: true,
+                grantFileProtocolExtraPrivileges: false,
+                enableCookieEncryption: false,
+                loadBrowserProcessSpecificV8Snapshot: false,
+                resetAdHocDarwinSignature: false,
+            }),
+        win.electronFuses
     );
     ok('config: the deep-link scheme', win.protocols[0].schemes[0] === 'rpforge');
     ok(
@@ -403,7 +580,9 @@ ok('initial: default with nothing saved', initialBounds(null, [display]) === DEF
         mac.files.some((f: string) => f.includes('darwin-x64'))
     );
     ok('config (macOS): unsigned resets the ad hoc signature', mac.electronFuses.resetAdHocDarwinSignature === true);
+    ok('config (macOS): archives are checked', mac.electronFuses.enableEmbeddedAsarIntegrityValidation === true);
     const lin = createBuildConfig('linux', 'AppImage', '0.1.0', false, 'x64') as any;
+    ok('config (linux): no archive check', lin.electronFuses.enableEmbeddedAsarIntegrityValidation === false);
     ok(
         'config (linux): AppImage + deb, version-less AppImage',
         lin.linux.target.join() === 'AppImage,deb' && !lin.appImage.artifactName.includes('version')

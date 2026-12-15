@@ -13,13 +13,14 @@ import {
     systemPreferences,
     type IpcMainInvokeEvent,
     type MediaAccessPermissionRequest,
+    type Session,
 } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { confirmHolder, readForgeLock, type ForgeLock } from '@quixomatic/rpf-core/forge-lock.ts';
 import { askHandoff, describeHolder, enterLink, readForgeKeys } from '@quixomatic/rpf/src/commands/forge-host.ts';
-import { DeepLinkQueue, findDeepLinkArg, type DeepLink } from './activation.ts';
+import { DeepLinkQueue, decideOpenLink, findDeepLinkArg, shownPath, type DeepLink } from './activation.ts';
 import { awaitHolderExit, BackendManager, type ConflictHolder, type ReadyInfo } from './backend.ts';
 import { IPC } from './channels.ts';
 import { APP_IDENTITY, RELEASES_URL } from './config.ts';
@@ -29,6 +30,7 @@ import { badgeCss, identityHome, IDENTITY_PACKAGE_FIELD, resolveIdentity } from 
 import { openDesktopLog } from './logs.ts';
 import { buildMenuTemplate, nextZoomLevel } from './menu.ts';
 import { errorPage, loadingPage, windowTitle } from './pages.ts';
+import { permissionAllowed, type PermissionAsk } from './permissions.ts';
 import { discoverShellEnv } from './shell-env.ts';
 import { UpdateService } from './updates/desktop-updates.ts';
 import { createElectronUpdater } from './updates/electron-updater.ts';
@@ -228,14 +230,6 @@ function createWindow(): BrowserWindow {
         openExternal(url);
         return { action: 'deny' };
     });
-    // Chromium asks before handing a link to an OS protocol handler, and allows it when nothing answers: external
-    // links go through openExternal only. macOS asks the person about the microphone once, before voice input records.
-    w.webContents.session.setPermissionRequestHandler((_c, permission, cb, details) => {
-        const audio = permission === 'media' && (details as MediaAccessPermissionRequest).mediaTypes?.includes('audio');
-        if (audio && process.platform === 'darwin')
-            void systemPreferences.askForMediaAccess('microphone').then(cb, () => cb(false));
-        else cb(permission !== 'openExternal');
-    });
     w.webContents.on('render-process-gone', (_e, details) => {
         log.write(`window: the page's process ended (${details.reason}); reloading`);
         if (details.reason !== 'clean-exit' && !w.isDestroyed()) w.webContents.reload();
@@ -256,6 +250,47 @@ function createWindow(): BrowserWindow {
     });
     void w.loadURL(loadingPage('Starting Forge…'));
     return w;
+}
+
+/**
+ * Answers Chromium's permission questions for a session (permissions.ts): its requests, and the checks it makes without
+ * one (reading the clipboard, local fonts, device names), which Electron grants when nothing answers. They cover every
+ * page and frame of the session.
+ * @param s the window's session
+ */
+function guardPermissions(s: Session): void {
+    const refused = new Set<string>();
+    /** Decides, and logs each refusal once, so a feature that needs a new permission is found here and not guessed. */
+    const decide = (ask: PermissionAsk): boolean => {
+        const ok = permissionAllowed(ask, current?.url ?? null);
+        const what = `${ask.permission}${ask.media?.length ? ` (${ask.media.join(', ')})` : ''}${ask.mainFrame ? '' : ' in a frame'}`;
+        if (!ok && !refused.has(what)) {
+            refused.add(what);
+            log.write(`permissions: refused ${what}`);
+        }
+        return ok;
+    };
+    s.setPermissionRequestHandler((_c, permission, cb, details) => {
+        const media = permission === 'media' ? (details as MediaAccessPermissionRequest) : undefined;
+        const ok = decide({
+            permission,
+            origin: media?.securityOrigin || details.requestingUrl,
+            mainFrame: details.isMainFrame,
+            media: media?.mediaTypes,
+        });
+        // macOS asks the person about the microphone once, before voice input records; only for a request we'd grant.
+        if (ok && media && process.platform === 'darwin')
+            void systemPreferences.askForMediaAccess('microphone').then(cb, () => cb(false));
+        else cb(ok);
+    });
+    s.setPermissionCheckHandler((_c, permission, origin, details) =>
+        decide({
+            permission,
+            origin: origin || details.securityOrigin || details.requestingUrl,
+            mainFrame: details.isMainFrame,
+            media: details.mediaType ? [details.mediaType] : undefined,
+        })
+    );
 }
 
 /**
@@ -374,27 +409,96 @@ function forgeShown(): boolean {
 
 /* ================================ Deep links ================================ */
 
+/** An `open` link is being decided or opened. */
+let openLinkBusy = false;
+
+/**
+ * The folders of the projects Forge has (its index file), as text: none of them is looked at. An unreadable index means
+ * no known project, so a link asks.
+ */
+function knownProjects(): string[] {
+    try {
+        const index = JSON.parse(readFileSync(join(HOME, 'projects', 'index.json'), 'utf8'));
+        return Object.values<{ path?: unknown }>(index.projects || {})
+            .map((p) => p?.path)
+            .filter((p): p is string => typeof p === 'string' && p !== '');
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Shows a message box on the window, so it can't end up behind it.
+ * @param o the message
+ * @returns the pressed button's index
+ */
+async function messageOnWindow(o: Electron.MessageBoxOptions): Promise<number> {
+    focusWindow();
+    const r = await (win ? dialog.showMessageBox(win, o) : dialog.showMessageBox(o));
+    return r.response;
+}
+
 /**
  * Acts on a deep link once the server is ready: focus (at a page), or open a project folder through the server's own
  * hand-off endpoint (it registers the project and tells this app to focus on it, the same path `rpf forge <dir>` takes).
+ * A folder is judged first (activation.ts decideOpenLink): nothing here or in the server touches it before that.
  * @param link the parsed link
  */
 async function handleDeepLink(link: DeepLink): Promise<void> {
-    log.write(`deep link: ${link.kind}${link.kind === 'open' ? ` ${link.dir}` : link.path ? ` ${link.path}` : ''}`);
+    log.write(`deep link: ${link.kind} ${shownPath((link.kind === 'open' ? link.dir : link.path) ?? '')}`.trimEnd());
     if (link.kind === 'focus' || !current) {
         focusWindow(link.kind === 'focus' ? link.path : undefined);
         return;
     }
+    // One question at a time: a page that fires links can't stack dialogs (or hide one behind another).
+    if (openLinkBusy) {
+        log.write('deep link: ignored, another one is being answered');
+        return;
+    }
+    openLinkBusy = true;
+    const { port } = current;
     try {
-        await askHandoff(HOME, current.port, { open: link.dir, focus: true });
+        const outcome = await decideOpenLink(link.dir, {
+            known: knownProjects,
+            refuse: async (path, kind) => {
+                await messageOnWindow({
+                    type: 'warning',
+                    title: IDENTITY.productName,
+                    message:
+                        kind === 'network'
+                            ? "Forge doesn't open network folders from a link."
+                            : "Forge can't open that folder from a link.",
+                    detail: `${shownPath(path)}\n\nNothing was opened.`,
+                    buttons: ['OK'],
+                });
+            },
+            ask: async (path) =>
+                (await messageOnWindow({
+                    type: 'warning',
+                    title: IDENTITY.productName,
+                    message: 'A link wants to open this folder in Forge.',
+                    detail:
+                        `${shownPath(path)}\n\nForge runs tools in the folders it opens. Open it only if you know this ` +
+                        'folder and trust where it came from.',
+                    buttons: ['Open folder', 'Cancel'],
+                    defaultId: 1,
+                    cancelId: 1,
+                    noLink: true,
+                })) === 0,
+            open: async (path) => {
+                await askHandoff(HOME, port, { open: path, focus: true });
+            },
+        });
+        log.write(`deep link: ${outcome}`);
     } catch (e) {
-        focusWindow();
-        await dialog.showMessageBox({
+        await messageOnWindow({
             type: 'error',
             title: IDENTITY.productName,
             message: "Forge couldn't open that folder.",
-            detail: `${link.dir}\n\n${(e as Error).message}`,
+            detail: `${shownPath(link.dir)}\n\n${(e as Error).message}`,
         });
+    } finally {
+        openLinkBusy = false;
     }
 }
 
@@ -700,6 +804,7 @@ async function boot(): Promise<void> {
             `rpf ${RPF_VERSION || '?'} at ${layout.rpfRoot}, ${app.isPackaged ? 'packaged' : 'unpackaged'}, ` +
             `${IDENTITY.kind} identity ${IDENTITY.appId}, rpf home ${HOME})`
     );
+    guardPermissions(session.defaultSession);
     installMenu();
     registerProtocol();
     setupUpdates();
