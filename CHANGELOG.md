@@ -3,6 +3,12 @@
 All notable changes to React Portal Forge (desktop). The public rpf packages are released in lockstep:
 every release round gives all of them the same version.
 
+## 1.0.16 (unreleased)
+
+- Forge 1.0.16 inside: approval modes per chat (Ask, Workspace, Full access) with "Allow for this chat" by rule and
+  a security fix to remembered approvals, decline with your words, honest Claude API errors, the images the agent
+  looks at in the chat, a fresh Claude session when rpf's tools change, and finished plans that send nothing.
+
 ## 1.0.15 (2026-12-15)
 
 - Forge 1.0.15 inside: the app's page has a Content-Security-Policy, and git and Prettier run nothing a project's own
