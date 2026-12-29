@@ -7,7 +7,10 @@ every release round gives all of them the same version.
 
 - Forge 1.0.16 inside: approval modes per chat (Ask, Workspace, Full access) with "Allow for this chat" by rule and
   a security fix to remembered approvals, decline with your words, honest Claude API errors, the images the agent
-  looks at in the chat, a fresh Claude session when rpf's tools change, and finished plans that send nothing.
+  looks at in the chat, a fresh Claude session when rpf's tools change, and finished plans that send nothing. Also:
+  project scripts ask once per chat in Workspace mode while checks run, stricter path rules for shell commands on
+  every OS, a revised plan shows what changed, the terminal drawer no longer stays on its spinner, and a browser
+  sign-in that another page can't cancel or crash.
 
 ## 1.0.15 (2026-12-15)
 
